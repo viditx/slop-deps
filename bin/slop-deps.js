@@ -113,9 +113,9 @@ async function runProfileWizard() {
   console.log(`
   Choose a scanning profile for this repository:
 
-  \x1b[1m[1]\x1b[0m Lean & Fast         Dependencies only
-  \x1b[1m[2]\x1b[0m Full Sentinel Suite Dependencies + Code Slop + Secrets
-  \x1b[1m[3]\x1b[0m Custom Config       Pick modules individually
+  \x1b[1m[1]\x1b[0m Lean & Fast   Dependencies only
+  \x1b[1m[2]\x1b[0m Full          Dependencies + Code Slop + Secrets
+  \x1b[1m[3]\x1b[0m Custom        Pick modules individually
 `);
   let choice = '1';
   try {

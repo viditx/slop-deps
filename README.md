@@ -63,14 +63,14 @@ The moment you run `npm install` or `pip install`:
 
 ---
 
-## Sentinel Profiles (Code Slop & Secrets)
+## Scan Profiles (Code Slop & Secrets)
 
 `slopdeps init` asks you to pick a scanning profile, persisted to `.slopdepsrc.json`:
 
 | Profile | Modules |
 |:---|:---|
 | `lean` (default) | Dependencies only |
-| `full` — Full Sentinel Suite | Dependencies + Code Slop + Secrets |
+| `full` | Dependencies + Code Slop + Secrets |
 | `custom` | Pick modules individually |
 
 - **Code Slop Scanner** flags AI placeholders committed to source: `// TODO`, `// ...rest of code`, `pass  # TODO`, `raise NotImplementedError`, and stray `debugger;` statements. A single-pass lexer keeps string literals, URLs, and template text out of the results.
@@ -90,7 +90,7 @@ slopdeps check express
 slopdeps check fake-jwt-decoder --json
 
 # Install zero-dependency git pre-commit hook (blocks agent/human hallucinated commits)
-# Interactive wizard: pick Lean & Fast / Full Sentinel Suite / Custom Config
+# Interactive wizard: pick Lean & Fast / Full / Custom
 slopdeps init
 slopdeps init --profile full   # non-interactive alternative
 

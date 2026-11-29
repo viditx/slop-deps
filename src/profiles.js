@@ -1,7 +1,7 @@
 // Scan profile definitions for `slop-deps init`.
 // A profile is the `scan` block persisted into .slopdepsrc.json; scanDirectory
-// gates its sentinel passes (code slop, secrets) off these flags. Dependencies
-// remain the core module but can be disabled for secrets-only audits.
+// gates code slop and secret passes off these flags. Dependencies remain the
+// core module but can be disabled for secrets-only audits.
 
 export const PROFILES = {
   lean: {
@@ -10,7 +10,7 @@ export const PROFILES = {
     scan: { dependencies: true, codeSlop: false, secrets: false }
   },
   full: {
-    label: 'Full Sentinel Suite',
+    label: 'Full',
     description: 'Dependencies + Code Slop + Secrets',
     scan: { dependencies: true, codeSlop: true, secrets: true }
   }
