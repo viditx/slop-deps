@@ -3,7 +3,7 @@ import { BookOpen, Terminal } from 'lucide-react';
 import { CatState, PixelSittingCat } from './PixelSittingCat';
 
 const GITHUB_REPO_URL = 'https://github.com/viditx/slop-deps';
-const VERSION = 'v0.0.6';
+const VERSION = 'v0.0.7';
 
 type Tab = 'overview' | 'threats' | 'security' | 'story';
 

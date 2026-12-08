@@ -1,3 +1,5 @@
+import { VERSION } from './version.js';
+
 const RAW = {
   reset: '\x1b[0m',
   bold: '\x1b[1m',
@@ -14,7 +16,7 @@ const c = isColorSupported
   : Object.fromEntries(Object.keys(RAW).map(k => [k, '']));
 
 export function printBanner() {
-  console.log(`${c.dim}slop-deps v0.0.5${c.reset}\n`);
+  console.log(`${c.dim}slop-deps v${VERSION}${c.reset}\n`);
 }
 
 export function printResults(findings, stats) {

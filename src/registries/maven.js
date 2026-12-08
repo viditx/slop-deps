@@ -1,6 +1,7 @@
 import { findTyposquatCandidate, typosquatSuggestion } from '../typosquat.js';
 import { cacheGet, cacheSet } from './cache.js';
 import { fetchWithRetry, discardBody } from './http.js';
+import { VERSION } from '../version.js';
 
 const REPOS = {
   central: 'https://repo1.maven.org/maven2/',
@@ -9,7 +10,7 @@ const REPOS = {
   jitpack: 'https://jitpack.io/'
 };
 
-const UA = 'slop-deps/0.0.5 (github.com/viditx/slop-deps)';
+const UA = `slop-deps/${VERSION} (github.com/viditx/slop-deps)`;
 const CACHE = new Map();
 const IN_FLIGHT = new Map();
 
