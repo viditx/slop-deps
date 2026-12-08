@@ -1,6 +1,6 @@
 import { findTyposquatCandidate, typosquatSuggestion } from '../typosquat.js';
 import { cacheGet, cacheSet } from './cache.js';
-import { fetchWithRetry } from './http.js';
+import { fetchWithRetry, discardBody } from './http.js';
 
 const CACHE = new Map();
 const IN_FLIGHT = new Map();
@@ -24,7 +24,9 @@ export async function checkNpmPackage(pkgName) {
   }
 
   const promise = (async () => {
-    const persisted = await cacheGet(`npm:${clean.toLowerCase()}`);
+    // v2 payload: v1 entries cached ageDays 999 from the abbreviated packument,
+    // so an upgraded install would keep reading the placeholder for 24h.
+    const persisted = await cacheGet(`npm:v2:${clean.toLowerCase()}`);
     if (persisted) {
       CACHE.set(pkgName, persisted);
       return persisted;
@@ -38,13 +40,19 @@ export async function checkNpmPackage(pkgName) {
     const url = `https://registry.npmjs.org/${encodedName}`;
 
     try {
+      // Abbreviated packument first: ~2.4x smaller and enough for existence,
+      // version count and dist-tags. It carries no `time`, `description` or
+      // per-version `scripts`, so every age-driven signal used to read the
+      // 999-day placeholder. The full document is fetched only when one of
+      // those signals can actually fire.
       const res = await fetchWithRetry(url, {
         headers: {
-          'Accept': 'application/vnd.npm.install-v1+json, application/json;q=0.9'
+          'Accept': 'application/vnd.npm.install-v1+json'
         }
       });
 
     if (res.status === 404) {
+      discardBody(res);
       const suggestion = typosquatSuggestion(clean, 'npm');
       const result = {
         name: pkgName,
@@ -60,6 +68,7 @@ export async function checkNpmPackage(pkgName) {
     }
 
     if (!res.ok) {
+      discardBody(res);
       return {
         name: pkgName,
         ecosystem: 'npm',
@@ -70,7 +79,27 @@ export async function checkNpmPackage(pkgName) {
       };
     }
 
-    const data = await res.json();
+    let data = await res.json();
+
+    // The abbreviated document has no `time`, `description` or `scripts`. Pull
+    // the full packument only when the verdict depends on them: a name-based
+    // typosquat candidate, or a package small enough to trip the
+    // install-script / fresh-release heuristics.
+    const abbrevVersions = Object.keys(data.versions || {});
+    const needsFullMetadata = abbrevVersions.length <= 3 || Boolean(findTyposquatCandidate(clean, 'npm'));
+    if (needsFullMetadata && !data.time) {
+      try {
+        const full = await fetchWithRetry(url, { headers: { 'Accept': 'application/json' } });
+        if (full.ok) {
+          data = await full.json();
+        } else {
+          discardBody(full);
+        }
+      } catch {
+        // Keep the abbreviated document. Unknown age stays unknown and is
+        // treated fail-closed below, never as an established package.
+      }
+    }
 
     // Check for unpublished tombstone
     if (data.time?.unpublished) {
@@ -87,7 +116,8 @@ export async function checkNpmPackage(pkgName) {
     }
 
     const createdDate = data.time?.created ? new Date(data.time.created) : null;
-    const ageDays = createdDate ? Math.floor((Date.now() - createdDate.getTime()) / (1000 * 60 * 60 * 24)) : 999;
+    const ageKnown = Boolean(createdDate) && !Number.isNaN(createdDate.getTime());
+    const ageDays = ageKnown ? Math.floor((Date.now() - createdDate.getTime()) / 86400000) : null;
     const versions = Object.keys(data.versions || {});
     const latestTag = data['dist-tags']?.latest;
     const latestScripts = (latestTag && data.versions?.[latestTag]?.scripts) || null;
@@ -101,7 +131,9 @@ export async function checkNpmPackage(pkgName) {
     let signals = [];
 
     // Typosquat: name is one or two edits from a hugely popular package
-    const squat = findTyposquatCandidate(clean, 'npm', ageDays);
+    // Unknown age must never read as "established": passing 0 keeps the
+    // candidate at suspect severity instead of silently downgrading it.
+    const squat = findTyposquatCandidate(clean, 'npm', ageKnown ? ageDays : 0);
     if (squat && squat.severity === 'suspect') {
       signals.push(
         squat.distance === 0
@@ -110,7 +142,7 @@ export async function checkNpmPackage(pkgName) {
       );
     }
 
-    if (hasInstallScripts && ageDays < 365 && versions.length <= 3) {
+    if (hasInstallScripts && versions.length <= 3 && (!ageKnown || ageDays < 365)) {
       signals.push('runs install scripts');
     }
 
@@ -124,7 +156,7 @@ export async function checkNpmPackage(pkgName) {
       status = 'SUSPICIOUS';
       risk = 'HIGH';
       message = 'Package exists on npm registry, but has 0 published versions.';
-    } else if (ageDays < 30 && versions.length <= 2) {
+    } else if (ageKnown && ageDays < 30 && versions.length <= 2) {
       status = 'SUSPICIOUS';
       risk = 'HIGH';
       message = `Created recently (${ageDays}d ago) with only ${versions.length} release(s). Review carefully.`;
@@ -137,6 +169,7 @@ export async function checkNpmPackage(pkgName) {
         risk,
         exists: true,
         ageDays,
+        ageKnown,
         versionsCount: versions.length,
         latestVersion: latestTag || versions[versions.length - 1] || 'none',
         description: data.description || '',
@@ -160,7 +193,7 @@ export async function checkNpmPackage(pkgName) {
     const result = await promise;
     if (result.status !== 'NETWORK_ERROR' && result.status !== 'UNKNOWN') {
       CACHE.set(pkgName, result);
-      cacheSet(`npm:${clean.toLowerCase()}`, result);
+      cacheSet(`npm:v2:${clean.toLowerCase()}`, result);
     }
     return result;
   } finally {

@@ -56,6 +56,9 @@ export function extractPackageJson(content, filePath = 'package.json') {
           if (cleanName.startsWith('@')) {
             const parts = cleanName.split('/');
             cleanName = parts.slice(0, 2).join('/');
+          } else if (cleanName.includes('/')) {
+            // GitHub shorthand dep ("org/repo") is not an npm registry name (#26)
+            continue;
           } else {
             cleanName = cleanName.split('/')[0];
           }
@@ -433,61 +436,140 @@ export function extractCargoToml(content, filePath = 'Cargo.toml') {
   const packages = [];
   const cleanContent = (content || '').replace(/^\uFEFF/, '');
   const lines = cleanContent.replace(/\r\n/g, '\n').split('\n');
-  let inDeps = false;
-  let currentSection = '';
+
+  // One dependency per [dependencies.<crate>] sub-table or `crate = { ... }`
+  // entry. TOML metadata keys (version, features, default-features, ...) are
+  // never crates, git/path/registry sources never touch crates.io, and
+  // `package = "real"` renames override the local key (#4, #5).
+  const SECTION_RE = /^\[+([^\]]+)\]+/;
+  const PLAIN_DEPS_RE = /^(?:workspace\.)?(?:dev-|build-)?dependencies$|^target\.[^.]+(?:\.[^]]*)?\.(?:dev-|build-)?dependencies$/;
+  const SUB_DEPS_RE = /^(?:(?:workspace\.)?(?:dev-|build-)?dependencies|target\.[^.]+(?:\.[^]]*)?\.(?:dev-|build-)?dependencies)\.([a-zA-Z0-9_-]+)$/;
+  const NON_DEP_KEYS = new Set(['version', 'features', 'default-features', 'default_features', 'optional', 'branch', 'rev', 'tag', 'package', 'path', 'git', 'registry', 'workspace', 'public']);
+  const SOURCE_KEYS_RE = /\b(?:path|git|registry|workspace)\s*=/;
+
+  const stripComment = (l) => {
+    let inQ = null;
+    for (let k = 0; k < l.length; k++) {
+      const c = l[k];
+      if (inQ) {
+        if (c === '\\') k++;
+        else if (c === inQ) inQ = null;
+      } else if (c === '"' || c === "'") inQ = c;
+      else if (c === '#') return l.slice(0, k);
+    }
+    return l;
+  };
+
   const seenKeys = new Map();
+  let section = '';
+  let subDep = null;   // pending [dependencies.<crate>] table
+  let inlineDep = null; // pending multi-line `crate = { ... }` in a plain section
+
+  const flushSubDep = () => {
+    if (!subDep) return;
+    if (!subDep.src) {
+      const name = (subDep.package || subDep.name).toLowerCase();
+      if (name) packages.push({ name, raw: subDep.raw, ecosystem: 'cargo', file: filePath, line: subDep.line });
+    }
+    subDep = null;
+  };
+
+  const emitInlineOrKey = (name, value, line, lineNum) => {
+    const src = SOURCE_KEYS_RE.test(value);
+    const pkgM = value.match(/\bpackage\s*=\s*"([^"]+)"/);
+    if (src) return;
+    const finalName = (pkgM ? pkgM[1] : name).toLowerCase();
+    if (finalName) packages.push({ name: finalName, raw: line, ecosystem: 'cargo', file: filePath, line: lineNum });
+  };
 
   for (let i = 0; i < lines.length; i++) {
-    let line = lines[i].trim();
-    const commentIdx = line.indexOf('#');
-    if (commentIdx !== -1) line = line.slice(0, commentIdx).trim();
+    let line = stripComment(lines[i]).trim();
     if (!line) continue;
 
-    const sectionMatch = line.match(/^\[+([^\]]+)\]+/);
-    if (sectionMatch) {
-      currentSection = sectionMatch[1].trim();
-      // [dependencies], [dev-dependencies], [build-dependencies], [workspace.dependencies],
-      // [target.'cfg(...)'.dependencies], and inline sub-tables like [dependencies.serde_derive]
-      const depsMatch = currentSection.match(/^(?:workspace\.)?(?:dev-|build-)?dependencies(?:\.([a-zA-Z0-9_-]+))?$/)
-        || currentSection.match(/^target\.[^.]+(?:\.[^]]*)?\.(?:dev-|build-)?dependencies(?:\.([a-zA-Z0-9_-]+))?$/);
-      inDeps = Boolean(depsMatch);
-      if (!seenKeys.has(currentSection)) seenKeys.set(currentSection, new Set());
-      if (inDeps && depsMatch[1]) {
-        packages.push({ name: depsMatch[1].toLowerCase(), raw: currentSection, ecosystem: 'cargo', file: filePath, line: i + 1 });
+    const sectionMatch = line.match(SECTION_RE);
+    if (sectionMatch && !inlineDep) {
+      flushSubDep();
+      section = sectionMatch[1].trim();
+      const sub = section.match(SUB_DEPS_RE);
+      if (sub) {
+        subDep = { name: sub[1].toLowerCase(), package: null, src: false, line: i + 1, raw: section };
       }
       continue;
     }
 
-    if (!inDeps) continue;
-
-    // path/git/registry-only deps never touch crates.io
-    if (/(?:path|git|registry|workspace)\s*=\s*(?!"[0-9])/i.test(line) && !/version\s*=/.test(line)) continue;
-    if (/^(?:path|git|registry)\s*=/i.test(line)) continue;
-
-    const match = line.match(/^([a-zA-Z0-9_-]+)\s*=\s*/);
-    if (match) {
-      const name = match[1].toLowerCase();
-      const sectionKeySet = seenKeys.get(currentSection) || new Set();
-      if (sectionKeySet.has(name)) {
-        packages.push({
-          name,
-          ecosystem: 'cargo',
-          file: filePath,
-          line: i + 1,
-          status: 'UNKNOWN',
-          risk: 'WARN',
-          exists: null,
-          message: `Malformed TOML: Duplicate key '${name}' in [${currentSection}] at line ${i + 1}`
-        });
+    // Multi-line inline table continuation in a plain deps section
+    if (inlineDep) {
+      inlineDep.buf += line + '\n';
+      for (const ch of line) {
+        if (ch === '{') inlineDep.depth++;
+        else if (ch === '}') inlineDep.depth--;
       }
-      sectionKeySet.add(name);
-      seenKeys.set(currentSection, sectionKeySet);
-
-      if (name && name !== 'workspace') {
-        packages.push({ name, raw: line, ecosystem: 'cargo', file: filePath, line: i + 1 });
+      if (inlineDep.depth <= 0) {
+        emitInlineOrKey(inlineDep.name, inlineDep.buf, inlineDep.buf.trim().slice(0, 200), inlineDep.line);
+        inlineDep = null;
       }
+      continue;
     }
+
+    if (subDep) {
+      const kv = line.match(/^([a-zA-Z0-9_-]+)\s*=\s*(.*)$/);
+      if (kv) {
+        const k = kv[1].toLowerCase();
+        if (k === 'package') {
+          const pm = kv[2].match(/"([^"]+)"/);
+          if (pm) subDep.package = pm[1];
+        } else if (SOURCE_KEYS_RE.test(line)) {
+          subDep.src = true;
+        }
+        subDep.raw += '\n' + line;
+      }
+      continue;
+    }
+
+    if (!PLAIN_DEPS_RE.test(section)) continue;
+
+    const kv = line.match(/^([a-zA-Z0-9_-]+)\s*=\s*(.*)$/);
+    if (!kv) continue;
+    const name = kv[1].toLowerCase();
+    const value = kv[2].trim();
+
+    const sectionKeySet = seenKeys.get(section) || new Set();
+    if (sectionKeySet.has(name)) {
+      packages.push({
+        name,
+        ecosystem: 'cargo',
+        file: filePath,
+        line: i + 1,
+        status: 'UNKNOWN',
+        risk: 'WARN',
+        exists: null,
+        message: `Malformed TOML: Duplicate key '${name}' in [${section}] at line ${i + 1}`
+      });
+    }
+    sectionKeySet.add(name);
+    seenKeys.set(section, sectionKeySet);
+
+    if (value.startsWith('{')) {
+      let depth = 0;
+      for (const ch of value) {
+        if (ch === '{') depth++;
+        else if (ch === '}') depth--;
+      }
+      if (depth > 0) {
+        inlineDep = { name, line: i + 1, depth, buf: value + '\n' };
+      } else {
+        emitInlineOrKey(name, value, line, i + 1);
+      }
+      continue;
+    }
+
+    // Metadata keys inside a plain deps section are malformed TOML, and
+    // path/git/registry-only deps never touch crates.io
+    if (NON_DEP_KEYS.has(name) || SOURCE_KEYS_RE.test(value)) continue;
+
+    packages.push({ name, raw: line, ecosystem: 'cargo', file: filePath, line: i + 1 });
   }
+  flushSubDep();
 
   return packages;
 }

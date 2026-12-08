@@ -204,8 +204,8 @@ function splitPythonStatements(line) {
           }
 
           for (const rootPkg of targetPkgs) {
-            if (rootPkg && !packages.has(rootPkg)) {
-              packages.set(rootPkg, {
+            if (rootPkg) {
+              packages.set(packages.size, {
                 name: rootPkg,
                 ecosystem: 'pypi',
                 file: filePath,
@@ -226,8 +226,8 @@ function splitPythonStatements(line) {
           const cleanItem = item.trim().split(/\s+as\s+/)[0].trim();
           if (cleanItem && !cleanItem.startsWith('.')) {
             const rootPkg = getPythonRootModule(cleanItem);
-            if (rootPkg && !packages.has(rootPkg)) {
-              packages.set(rootPkg, {
+            if (rootPkg) {
+              packages.set(packages.size, {
                 name: rootPkg,
                 ecosystem: 'pypi',
                 file: filePath,
@@ -246,8 +246,8 @@ function splitPythonStatements(line) {
         const rawModule = dynMatch[1].trim();
         if (rawModule && !rawModule.startsWith('.')) {
           const rootPkg = getPythonRootModule(rawModule);
-          if (rootPkg && !packages.has(rootPkg)) {
-            packages.set(rootPkg, {
+          if (rootPkg) {
+            packages.set(packages.size, {
               name: rootPkg,
               ecosystem: 'pypi',
               file: filePath,
@@ -272,9 +272,10 @@ function splitPythonStatements(line) {
               file: filePath,
               line: lineNum,
               raw: dynCallMatch[0].trim() + ')',
-              status: 'UNKNOWN',
+              status: 'DYNAMIC',
               risk: 'WARN',
               exists: null,
+              dynamic: true,
               message: `Statically unresolvable Python dynamic import: '${rawArg}'`
             });
           }

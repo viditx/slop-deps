@@ -9,12 +9,23 @@ const DEFAULTS = {
 };
 
 export function getAiConfig(env = process.env) {
-  const key = env.SLOP_AI_KEY || env.OPENAI_API_KEY || env.ANTHROPIC_API_KEY || '';
+  // Key must match the provider: SLOP_AI_KEY is an explicit override, otherwise
+  // only the selected provider's own env var is used — an OpenAI key must never
+  // be sent to api.anthropic.com (or vice versa) (#6).
   const provider = (env.SLOP_AI_PROVIDER || (env.ANTHROPIC_API_KEY && !env.OPENAI_API_KEY ? 'anthropic' : 'openai')).toLowerCase();
+  const key = env.SLOP_AI_KEY
+    || (provider === 'anthropic' ? env.ANTHROPIC_API_KEY : env.OPENAI_API_KEY)
+    || '';
   const defaults = DEFAULTS[provider] || DEFAULTS.openai;
   const baseUrl = (env.SLOP_AI_BASE_URL || defaults.baseUrl).replace(/\/+$/, '');
   const model = env.SLOP_AI_MODEL || defaults.model;
-  if (!key && (baseUrl.includes('://127.0.0.1') || baseUrl.includes('://localhost'))) {
+  // Local endpoint detection by HOST, not substring (#47): a plain includes()
+  // would classify http://localhost.evil.com as local and skip the key.
+  let isLocalHost = false;
+  try {
+    isLocalHost = ['127.0.0.1', 'localhost', '::1', '[::1]'].includes(new URL(baseUrl).hostname);
+  } catch {}
+  if (!key && isLocalHost) {
     // local endpoints (Ollama, llama.cpp) usually need no key
     return { key: 'local', provider, baseUrl, model, local: true };
   }

@@ -8,8 +8,7 @@ import { updateAgentSystemInstructions } from '../src/agent-guard.js';
 import { toSarif } from '../src/sarif.js';
 import { updateCorpus } from '../src/update-corpus.js';
 import { profileFromChoice, applyProfile } from '../src/profiles.js';
-
-const VERSION = '0.0.5';
+import { VERSION } from '../src/version.js';
 
 const FIX_SYSTEM = `You fix broken package imports in source code. The scanner found imports referencing packages that do not exist on the registry (AI hallucinations) or that typosquat popular packages. For each finding, return the corrected import line: keep the language, style and named bindings identical, only change the package specifier to the real package the code clearly intended. If no real package plausibly matches, set "new" to null. Respond ONLY with a JSON array, no prose, no code fences.`;
 
@@ -42,14 +41,18 @@ OPTIONS:
   --fix               Attempt BYOK AI-assisted import repair with .slop-deps.bak backups
   --json              Output findings as raw JSON (ideal for CI/CD pipelines)
   --sarif             Output SARIF 2.1.0 for GitHub code scanning
-  --strict            Exit with code 2 if suspicious packages, network errors, or warnings occur
+  --strict            Exit 2 on suspicious/unverifiable findings (a confirmed
+                      hallucination still exits 1 — code 1 always wins)
   -v, --version       Display version number
   -h, --help          Display this help message
 
 EXIT CODES:
   0   All dependencies verified or clean
-  1   Critical hallucinated packages detected (fails CI/CD or pre-commit)
-  2   Target directory not found or network verification incomplete
+  1   Confirmed hallucinated package detected (always wins over code 2;
+      fails CI/CD or pre-commit)
+  2   Target directory not found, tool error, network verification
+      incomplete, or a package that exists but looks suspicious / could
+      not be verified (only when no code-1 condition is present)
 `);
   process.exit(0);
 }
@@ -150,8 +153,18 @@ async function runProfileWizard() {
 async function run() {
   if (args[0] === 'init') {
     const fs = await import('fs');
-    const gitDir = path.resolve(process.cwd(), '.git');
-    if (!fs.existsSync(gitDir) || !fs.statSync(gitDir).isDirectory()) {
+    // Worktrees and submodules keep .git as a FILE — ask git for the real
+    // repository dir instead of assuming ./.git exists (#11)
+    const { spawnSync } = await import('child_process');
+    const rev = spawnSync('git', ['rev-parse', '--git-common-dir'], { cwd: process.cwd(), encoding: 'utf-8' });
+    let gitDir = null;
+    if (rev.status === 0 && rev.stdout.trim()) {
+      gitDir = path.resolve(process.cwd(), rev.stdout.trim());
+    } else {
+      const legacy = path.resolve(process.cwd(), '.git');
+      if (fs.existsSync(legacy) && fs.statSync(legacy).isDirectory()) gitDir = legacy;
+    }
+    if (!gitDir) {
       console.error('\x1b[31m✖ ERROR:\x1b[0m No .git repository found in current directory. Run this inside your git repo.\n');
       process.exit(2);
     }
@@ -173,14 +186,46 @@ async function run() {
       console.log('  \x1b[33m•\x1b[0m Non-interactive session: defaulting to \x1b[1mLean & Fast\x1b[0m (dependencies only). Re-run in a terminal to pick a profile.');
     }
 
-    const hooksDir = path.join(gitDir, 'hooks');
+    // Honor core.hooksPath (husky & friends install there) so the hook
+    // actually runs (#11)
+    const hp = spawnSync('git', ['config', 'core.hooksPath'], { cwd: process.cwd(), encoding: 'utf-8' });
+    const hooksDir = (hp.status === 0 && hp.stdout.trim())
+      ? path.resolve(process.cwd(), hp.stdout.trim())
+      : path.join(gitDir, 'hooks');
     if (!fs.existsSync(hooksDir)) {
       fs.mkdirSync(hooksDir, { recursive: true });
     }
     const preCommitHook = path.join(hooksDir, 'pre-commit');
-    const hookScript = `#!/bin/sh\n# slop-deps pre-commit security gate against hallucinated packages\nnpx slop-deps --staged --strict\n`;
+
+    // Never destroy an existing hook (#11): back it up first and say where.
+    if (fs.existsSync(preCommitHook)) {
+      const existing = fs.readFileSync(preCommitHook, 'utf-8');
+      if (!existing.includes('slop-deps')) {
+        const bak = `${preCommitHook}.slop-deps.bak`;
+        if (!fs.existsSync(bak)) {
+          fs.copyFileSync(preCommitHook, bak);
+          console.log(`  \x1b[33m•\x1b[0m Existing pre-commit hook backed up to ${path.basename(bak)} (git runs only one hook — merge it back if needed).`);
+        }
+      }
+    }
+
+    // Prefer the locally installed binary and never fetch code from npm at
+    // commit time — npx without --no-install executes unpinned remote code on
+    // every commit and blocks offline work (#12).
+    const hookScript = `#!/bin/sh
+# slop-deps pre-commit security gate against hallucinated packages
+if [ -x "./node_modules/.bin/slop-deps" ]; then
+  exec "./node_modules/.bin/slop-deps" --staged --strict
+fi
+if command -v slop-deps >/dev/null 2>&1; then
+  exec slop-deps --staged --strict
+fi
+echo "slop-deps pre-commit: not installed locally, skipping the dependency gate." >&2
+echo "  install it with: npm install -D slop-deps" >&2
+exit 0
+`;
     fs.writeFileSync(preCommitHook, hookScript, { mode: 0o755 });
-    console.log('  \x1b[32m✔\x1b[0m Installed git pre-commit hook at .git/hooks/pre-commit');
+    console.log(`  \x1b[32m✔\x1b[0m Installed git pre-commit hook at ${path.relative(process.cwd(), preCommitHook) || preCommitHook}`);
 
     const rcPath = path.join(process.cwd(), '.slopdepsrc.json');
     let existingRc = {};
@@ -213,11 +258,29 @@ async function run() {
     }
     let eco = 'npm';
     for (let i = 2; i < args.length; i++) {
-      if (args[i] === '--pypi' || args[i] === '-p') eco = 'pypi';
-      else if (args[i] === '--crates' || args[i] === '-c') eco = 'crates';
-      else if (args[i] === '--maven' || args[i] === '-m') eco = 'maven';
-      else if (args[i] === '--npm') eco = 'npm';
-      else if (args[i].startsWith('--ecosystem=')) eco = args[i].split('=')[1].toLowerCase();
+      const a = args[i];
+      if (a === '--pypi' || a === '-p') eco = 'pypi';
+      else if (a === '--crates' || a === '-c') eco = 'crates';
+      else if (a === '--maven' || a === '-m') eco = 'maven';
+      else if (a === '--npm') eco = 'npm';
+      else if (a.startsWith('--ecosystem=')) eco = a.slice('--ecosystem='.length).trim().toLowerCase();
+      else if (a === '--ecosystem' || a === '-e') {
+        const val = args[i + 1];
+        if (!val || val.startsWith('-')) {
+          console.error(`\x1b[31m✖ ERROR:\x1b[0m Option '${a}' requires an ecosystem: npm | pypi | crates | maven\n`);
+          process.exit(2);
+        }
+        eco = val.trim().toLowerCase();
+        i++;
+      }
+    }
+
+    // Accept ecosystem aliases: cargo/rust == crates (#15)
+    if (eco === 'cargo' || eco === 'rust') eco = 'crates';
+
+    if (!['npm', 'pypi', 'crates', 'maven'].includes(eco)) {
+      console.error(`\x1b[31m✖ ERROR:\x1b[0m Unknown ecosystem '${eco}'. Use npm | pypi | crates | maven.\n`);
+      process.exit(2);
     }
 
     let checkResult;
@@ -225,8 +288,8 @@ async function run() {
       const { checkPyPiPackage } = await import('../src/registries/pypi.js');
       checkResult = await checkPyPiPackage(pkgArg);
     } else if (eco === 'crates') {
-      const { checkCratesPackage } = await import('../src/registries/rust.js');
-      checkResult = await checkCratesPackage(pkgArg);
+      const { checkRustPackage } = await import('../src/registries/rust.js');
+      checkResult = await checkRustPackage(pkgArg);
     } else if (eco === 'maven') {
       const { checkMavenPackage } = await import('../src/registries/maven.js');
       checkResult = await checkMavenPackage(pkgArg);
@@ -235,22 +298,43 @@ async function run() {
       checkResult = await checkNpmPackage(pkgArg);
     }
 
+    // Verdict contract, aligned with the scan exit codes: 0 verified-clean,
+    // 1 hallucinated, 2 suspicious / unverifiable / invalid. A network blip or
+    // a malformed name must never be reported as a hallucinated package.
+    const status = checkResult.status;
+    const isUnverifiable = checkResult.exists === null || status === 'UNKNOWN' || status === 'NETWORK_ERROR';
+    const isInvalid = status === 'INVALID';
+    const isSuspicious = checkResult.exists === true && (status === 'SUSPICIOUS' || checkResult.risk === 'HIGH');
+    const looksLikeLookalike = checkResult.exists === true && /resembles|verify this/i.test(checkResult.message || '');
+
+    let exitCode;
+    if (isInvalid || isUnverifiable) exitCode = 2;
+    else if (checkResult.exists === false) exitCode = 1;
+    else if (isSuspicious) exitCode = 2;
+    else exitCode = 0;
+
     if (args.includes('--json')) {
       console.log(JSON.stringify(checkResult, null, 2));
     } else {
       printBanner();
-      if (checkResult.exists) {
-        console.log(`  \x1b[32m✔ VERIFIED\x1b[0m  \x1b[1m${checkResult.name}\x1b[0m (${eco}) exists on registry.`);
-        if (checkResult.risk === 'WARN' || checkResult.message?.includes('edit from')) {
-          console.log(`  \x1b[33m▲ WARN\x1b[0m      ${checkResult.message}`);
-        }
-        console.log('');
-      } else {
+      if (isInvalid) {
+        console.log(`  \x1b[31m✖ INVALID\x1b[0m   \x1b[1m${checkResult.name}\x1b[0m (${eco}) is not a valid package specifier.`);
+        console.log(`              ${checkResult.message}\n`);
+      } else if (isUnverifiable) {
+        console.log(`  \x1b[33m? UNVERIFIED\x1b[0m \x1b[1m${checkResult.name}\x1b[0m (${eco}) could not be checked.`);
+        console.log(`              ${checkResult.message}\n`);
+      } else if (checkResult.exists === false) {
         console.log(`  \x1b[31m✖ CRITICAL\x1b[0m  \x1b[1m${checkResult.name}\x1b[0m (${eco})`);
         console.log(`              ${checkResult.message}\n`);
+      } else {
+        console.log(`  \x1b[32m✔ VERIFIED\x1b[0m  \x1b[1m${checkResult.name}\x1b[0m (${eco}) exists on registry.`);
+        if (isSuspicious || checkResult.risk === 'WARN' || looksLikeLookalike) {
+          console.log(`  \x1b[33m▲ RISK\x1b[0m      ${checkResult.message}`);
+        }
+        console.log('');
       }
     }
-    process.exit(checkResult.exists ? 0 : 1);
+    process.exit(exitCode);
   }
   if (isClearCache) {
     const { cacheClear, cachePath } = await import('../src/registries/cache.js');
@@ -283,6 +367,8 @@ async function run() {
     slopdeps --help\n`);
     } else if (isJson) {
       console.log(JSON.stringify({ findings: [], stats: { total: 0, critical: 0, high: 0, warn: 0, clean: 0 }, message: 'Bare scan in user home/root directory skipped. Provide a project directory.' }, null, 2));
+    } else if (isSarif) {
+      console.log(JSON.stringify(toSarif([]), null, 2));
     }
     process.exit(0);
   }
@@ -315,19 +401,31 @@ async function run() {
   // AI Agent & User Warning Condition: Blocked packages update SYSTEM.md and alert user
   // Sentinel findings (secrets/code slop) print their own dedicated alerts.
   const criticalPackages = findings.filter(f => (f.risk === 'CRITICAL' || f.status === 'HALLUCINATED') && !f.type);
-  if (criticalPackages.length > 0) {
-    const guardRes = updateAgentSystemInstructions(targetDir, criticalPackages);
-    if (!isJson && !isSarif) {
-      printUserWarning(criticalPackages.length);
+  if (criticalPackages.length > 0 && !isJson && !isSarif) {
+    printUserWarning(criticalPackages.length);
+    // Machine-readable modes are read-only: --json / --sarif must never rewrite
+    // SYSTEM.md as a side effect of a CI scan. Scanning a directory other than
+    // the launch cwd is also side-effect free (#21): instructions files belong
+    // to the project the agent is actually working in.
+    if (path.resolve(targetDir) === path.resolve(process.cwd())) {
+      const guardRes = updateAgentSystemInstructions(targetDir, criticalPackages);
       if (guardRes.success) {
         console.log(`  \x1b[32m✔\x1b[0m Auto-updated AI agent rules in \x1b[1m${guardRes.file}\x1b[0m with blocked package list.\n`);
       }
     }
   }
 
+  if (isFix && (isSarif || isJson)) {
+    // --fix mutates files and prints a diff-style report; it cannot be
+    // represented in JSON/SARIF output (#44) — fail loudly instead of silently
+    // ignoring the flag.
+    console.error('\x1b[31m✖ ERROR:\x1b[0m --fix cannot be combined with --json or --sarif (it writes files and prints a diff).\n');
+    process.exit(2);
+  }
+
   if (isFix && !isSarif && !isJson) {
     const { getAiConfig, aiChat } = await import('../src/ai.js');
-    const { buildUserPrompt, parseFixes, applyFixes } = await import('../src/fixer.js');
+    const { buildUserPrompt, parseFixes, applyFixes, selectFixableFindings } = await import('../src/fixer.js');
     const ai = getAiConfig();
     if (!ai) {
       console.error(`\x1b[31m✖ --fix needs a BYOK key.\x1b[0m Set one of:
@@ -336,7 +434,7 @@ Optional: SLOP_AI_PROVIDER=openai|anthropic, SLOP_AI_MODEL, SLOP_AI_BASE_URL
 Tip: point SLOP_AI_BASE_URL at http://127.0.0.1:11434/v1 (Ollama) to keep fixes fully local.\n`);
       process.exit(2);
     }
-    const fixable = findings.filter(f => (f.risk === 'CRITICAL' || f.risk === 'HIGH') && f.file && f.raw);
+    const fixable = selectFixableFindings(findings);
     if (fixable.length === 0) {
       console.log('  \x1b[32m✔\x1b[0m Nothing to fix : no critical/suspicious import findings.\n');
       process.exit(stats.critical > 0 ? 1 : 0);
@@ -370,15 +468,29 @@ Tip: point SLOP_AI_BASE_URL at http://127.0.0.1:11434/v1 (Ollama) to keep fixes 
     process.exit(0);
   }
 
-  const hasUnknown = stats.unknown > 0 || (stats.warn > 0 && findings.some(f => f.exists === null));
+  const hasUnknown = stats.unknown > 0 || (stats.warn > 0 && findings.some(f => f.exists === null && !f.dynamic));
   const hasNotExists = stats.critical > 0 || stats.notExists > 0;
 
+  // Offline scans cannot verify against live registries (F-15): when every
+  // non-clean finding is an UNKNOWN/WARN (exists === null) the verification is
+  // incomplete, not clean — exit 2 as the docs' strict-failure/error code, so
+  // CI gates on "could not verify" instead of silently passing.
+  if (isOffline && !hasNotExists && hasUnknown) {
+    process.exit(2);
+  }
+
   if (isStrict) {
-    if (hasUnknown || stats.suspicious > 0 || stats.warn > 0) {
-      process.exit(2);
-    }
+    // Dynamic specifiers (require(var), import(`x${y}`)) are ordinary code
+    // shapes: they never fail --strict (#13)
+    const hasBlockingWarn = findings.some(f => f.risk === 'WARN' && !f.dynamic);
+    // Order matters (#1): a confirmed hallucination is the harder failure and
+    // must win the exit code — CI that treats 2 as soft/retry would otherwise
+    // let a fake package through whenever any warning is also present.
     if (hasNotExists) {
       process.exit(1);
+    }
+    if (hasUnknown || stats.suspicious > 0 || hasBlockingWarn) {
+      process.exit(2);
     }
     process.exit(0);
   } else {

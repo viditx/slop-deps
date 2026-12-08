@@ -1,4 +1,5 @@
-// Persistent verification cache — a single JSON file in the OS temp dir.
+// Persistent verification cache — a single JSON file under the user's cache
+// dir (LOCALAPPDATA on Windows, XDG_CACHE_HOME/~/.cache elsewhere).
 // Exists results live 24h; HALLUCINATED (404) results live only 6h because a
 // free name can be registered as a trap at any moment. Cache failures never
 // break scans. Zero dependencies.
@@ -81,14 +82,26 @@ export async function cacheFlush() {
     } catch (err) {
       if (err.code !== 'ENOENT') throw err;
     }
-    await fs.writeFile(CACHE_FILE, JSON.stringify(store), { encoding: 'utf-8', mode: 0o600 });
+    // Atomic write (temp + rename): a crashed process must never leave a
+    // truncated cache.json behind — the next load() would start from zero.
+    const tmpFile = `${CACHE_FILE}.tmp.${process.pid}`;
+    await fs.writeFile(tmpFile, JSON.stringify(store), { encoding: 'utf-8', mode: 0o600 });
+    await fs.rename(tmpFile, CACHE_FILE).catch(async (err) => {
+      // Windows rename over an existing file can fail on some FS states
+      if (err) {
+        await fs.writeFile(CACHE_FILE, JSON.stringify(store), { encoding: 'utf-8', mode: 0o600 });
+      }
+    });
   } catch {
     // read-only tmpdir or race with another process — in-memory cache still works
   }
 }
 
 export async function cacheClear() {
-  store = {};
+  // Null-prototype store + a reset loader: a wiped cache must not resurrect a
+  // stale load() promise or hand back a prototype-bearing object.
+  store = Object.create(null);
+  loader = null;
   dirty = false;
   try {
     await fs.unlink(CACHE_FILE);

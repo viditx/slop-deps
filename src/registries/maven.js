@@ -1,11 +1,12 @@
 import { findTyposquatCandidate, typosquatSuggestion } from '../typosquat.js';
 import { cacheGet, cacheSet } from './cache.js';
-import { fetchWithRetry } from './http.js';
+import { fetchWithRetry, discardBody } from './http.js';
 
 const REPOS = {
   central: 'https://repo1.maven.org/maven2/',
   google: 'https://dl.google.com/dl/android/maven2/',
-  plugins: 'https://plugins.gradle.org/m2/'
+  plugins: 'https://plugins.gradle.org/m2/',
+  jitpack: 'https://jitpack.io/'
 };
 
 const UA = 'slop-deps/0.0.5 (github.com/viditx/slop-deps)';
@@ -41,8 +42,12 @@ export async function checkMavenPackage(pkgCoord) {
   if (CACHE.has(pkgCoord)) return CACHE.get(pkgCoord);
   if (IN_FLIGHT.has(pkgCoord)) return IN_FLIGHT.get(pkgCoord);
 
-  const clean = pkgCoord?.trim().toLowerCase();
-  const parts = clean ? clean.split(':') : [];
+  // Coordinates are case-sensitive on Maven Central (artifactId is a URL path
+  // segment): biz.aQute.bnd:biz.aQute.bnd.gradle must be probed with its
+  // original casing (F-02). Only the cache keys are normalized.
+  const trimmed = pkgCoord?.trim();
+  const clean = trimmed ? trimmed.toLowerCase() : '';
+  const parts = trimmed ? trimmed.split(':') : [];
   if (parts.length < 2 || !parts[0] || !parts[1] || !/^[a-zA-Z0-9_.-]+$/.test(parts[0]) || !/^[a-zA-Z0-9_.-]+$/.test(parts[1])) {
     const invalid = {
       name: pkgCoord,
@@ -68,10 +73,24 @@ export async function checkMavenPackage(pkgCoord) {
     }
 
     const isGoogle = group.startsWith('androidx.') || group.startsWith('com.android.') || group.startsWith('com.google.android.');
-    const isPlugin = artifact.endsWith('.gradle.plugin') || group.startsWith('org.gradle.');
+    // Plugin Portal-only artifacts come in two shapes (F-03): the marker
+    // `<plugin-id>.gradle.plugin` form, and the implementation artifact form
+    // `<group>.<name>:<name>-gradle-plugin` (e.g. me.champeau.jmh:jmh-gradle-plugin),
+    // which is published to plugins.gradle.org but NOT to Maven Central.
+    const isPlugin =
+      artifact.endsWith('.gradle.plugin') ||
+      artifact.endsWith('-gradle-plugin') ||
+      artifact.endsWith('-gradle-plugin-scala') ||
+      group.startsWith('org.gradle.');
+    // JitPack builds com.github.User:Repo / com.gitlab.User:Repo coordinates
+    // on demand (#30) — probing Central alone would report real deps as
+    // hallucinated.
+    const isJitPack = group.startsWith('com.github.') || group.startsWith('com.gitlab.');
 
     const repoList = [];
-    if (isPlugin) {
+    if (isJitPack) {
+      repoList.push(REPOS.jitpack, REPOS.central, REPOS.google);
+    } else if (isPlugin) {
       repoList.push(REPOS.plugins, REPOS.google, REPOS.central);
     } else if (isGoogle) {
       repoList.push(REPOS.google, REPOS.central);
@@ -92,6 +111,7 @@ export async function checkMavenPackage(pkgCoord) {
           headers: { 'User-Agent': UA }
         });
         if (res.status === 404) {
+          discardBody(res);
           continue;
         }
         if (res.ok) {
@@ -99,6 +119,7 @@ export async function checkMavenPackage(pkgCoord) {
           foundRepo = repoUrl;
           break;
         } else {
+          discardBody(res);
           networkErrors.push(`HTTP ${res.status} from ${repoUrl}`);
         }
       } catch (err) {

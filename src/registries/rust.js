@@ -1,6 +1,6 @@
 import { findTyposquatCandidate, typosquatSuggestion } from '../typosquat.js';
 import { cacheGet, cacheSet } from './cache.js';
-import { fetchWithRetry } from './http.js';
+import { fetchWithRetry, discardBody } from './http.js';
 
 const CRATES_URL = 'https://crates.io/api/v1/crates/';
 // crates.io mandates a descriptive User-Agent for API clients
@@ -55,8 +55,9 @@ export async function checkRustPackage(pkgName) {
           headers: { 'User-Agent': UA },
         });
         lastStatus = res.status;
-        if (res.status === 404) continue;
+        if (res.status === 404) { discardBody(res); continue; }
         if (!res.ok) {
+          discardBody(res);
           return {
             name: pkgName, ecosystem: 'cargo', status: 'UNKNOWN', risk: 'WARN', exists: null,
             message: `crates.io returned HTTP ${res.status}`

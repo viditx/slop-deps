@@ -8,8 +8,7 @@ export const NODE_BUILTINS = new Set([
   'timers/promises', 'tls', 'trace_events', 'tty', 'url', 'util',
   'util/types', 'v8', 'vm', 'wasi', 'worker_threads', 'zlib',
   'test', 'assert/strict', 'dns/promises', 'inspector/promises',
-  'sqlite', 'stream/consumers', 'readline/promises', 'test/reporters', 'sea',
-  'sidecar_sdk'
+  'sqlite', 'stream/consumers', 'readline/promises', 'test/reporters', 'sea'
 ]);
 
 export const PYTHON_BUILTINS = new Set([
@@ -45,9 +44,22 @@ export const PYTHON_BUILTINS = new Set([
   'wsgiref', 'xdrlib', 'xml', 'xmlrpc', 'zipapp', 'zipfile', 'zipimport',
   'zlib', 'zoneinfo', 'tomllib',
   'pip', 'setuptools', 'antigravity',
-  'bmesh', 'bpy', 'mathutils', 'gpu', 'aud', 'sidecar_sdk',
+  'bmesh', 'bpy', 'mathutils', 'gpu', 'aud',
   'and', 'or', 'in', 'not', 'python_version', 'platform_system', 'os_name',
-  '__future__', '__main__', 'nt'
+  '__future__', '__main__', 'nt',
+  // Python 2 stdlib shims (F-08): genuine 2.x stdlib module names that never
+  // existed as PyPI distributions. Legacy code importing them is not
+  // hallucinating; the dist never existed because the module shipped with CPython.
+  'stringio', 'cstringio', 'urllib2', 'htmlentitydefs', 'htmllib',
+  'markupbase', 'sgmllib', 'cookielib', 'cookie', 'htmlparser',
+  'basehttpserver', 'simplehttpserver', 'cgihttpserver', 'socketserver2',
+  'cpickle', 'copy_reg', 'dummy_thread', 'dummy_threading',
+  'md5', 'sha', 'mimetools', 'mimewriter', 'multifile', 'mutex', 'new',
+  'repr', 'rexec', 'rfc822', 'robotparser', 'sets', 'thread', 'whichdb',
+  'xmllib', 'commands', 'cmp', 'cmpcache', 'dircache', 'fpformat',
+  'hotshot', 'imageop', 'linuxaudiodev', 'macpath', 'macurl2path',
+  'mhlib', 'nturl2path', 'popen2', 'rgbimg', 'statcache', 'statvfs',
+  'audiodev', 'anydbm', 'bsddb', 'future_builtins', 'ic', 'jpeg', 'parity'
 ]);
 
 export const RUST_BUILTINS = new Set([

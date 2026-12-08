@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.6] - 2026-12-08
+
+### Fixed
+- **JS/TS & JSX Scanner (`src/extractors/js-ts.js`)**: Fixed JSX closing tags (`</tag>`) and unterminated regex candidates hiding subsequent imports/requires; skipped `file:///`, URL-scheme, and relative-path template literal dynamic imports; fixed trailing double-backtick in template literal masking.
+- **Registry Accuracy (`src/registries/npm.js`, `src/registries/maven.js`, `src/registries/http.js`, `src/typosquat.js`)**: Fetched full npm metadata so real package `ageDays` is used instead of the 999-day placeholder; preserved case-sensitivity for Maven coordinates; cancelled response bodies on retried 429/5xx requests; canonicalized `-`/`_` separators for PyPI and Cargo.
+- **Cargo & Manifests (`src/extractors/manifests.js`, `src/extractors/rust.js`, `src/builtins.js`)**: Handled `[dependencies.name]` sub-tables as single dependencies, honored `package = "..."` renames, stripped comments/strings in Rust extractor, removed ghost `sidecar_sdk` builtin, and added `.vue`/`.svelte`/`.astro` traversal.
+- **CLI, Fixer & Gate Safety (`bin/slop-deps.js`, `src/ai.js`, `src/fixer.js`, `src/index.js`, `src/agent-guard.js`)**: Fixed `check --crates` crash and `--strict` exit code ordering (`CRITICAL` exit 1 wins over `WARN` exit 2); matched AI keys strictly to selected provider; excluded secrets and code slop from `--fix` payloads; kept `--json`/`--sarif` read-only; enforced atomic backup guards; added inline `slop-deps-ignore` and `.slopdepsrc.json` `ignore` list support.
+
+### Changed
+- Added single-source-of-truth `src/version.js` (`0.0.6`).
+- Test suite expanded to 114 tests (114/114 pass).
+
 ## [0.0.5] - 2026-11-28
 
 ### Added

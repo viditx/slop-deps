@@ -34,6 +34,43 @@ const PREFIX_RULES = [
     id: 'stripe-secret-key',
     label: 'Stripe secret key',
     re: /\b(?:sk|rk)_(?:test|live)_[A-Za-z0-9]{16,}\b/g
+  },
+  {
+    id: 'npm-token',
+    label: 'npm automation token',
+    re: /\bnpm_[A-Za-z0-9]{30,}\b/g
+  },
+  {
+    id: 'gitlab-pat',
+    label: 'GitLab personal access token',
+    re: /\bglpat-[A-Za-z0-9_\-]{20,}\b/g
+  },
+  {
+    id: 'slack-token',
+    label: 'Slack token',
+    re: /\bxox[baprs]-[A-Za-z0-9\-]{10,}\b/g
+  },
+  {
+    id: 'google-api-key',
+    label: 'Google API key',
+    re: /\bAIza[0-9A-Za-z_\-]{35}\b/g
+  }
+];
+
+// Whole-content rules: multi-line blocks and URL credentials that never sit
+// cleanly on one line (#20).
+const CONTENT_RULES = [
+  {
+    id: 'pem-private-key',
+    label: 'private key block',
+    re: /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
+    preview: (m) => '-----BEGIN…KEY'
+  },
+  {
+    id: 'db-url-credentials',
+    label: 'database URL with embedded credentials',
+    re: /\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp|mariadb):\/\/[^:\/\s@]+:[^@\/\s]+@[^\s'"<>]+/gi,
+    preview: (m) => m[0].replace(/:\/\/([^:\/\s@]+):[^@\/\s]+@/, '://$1:[REDACTED]@').slice(0, 24) + '…'
   }
 ];
 
@@ -107,6 +144,26 @@ function buildFinding(id, label, token, filePath, lineNo, contextName) {
 export function scanSecrets(sourceCode, filePath = '') {
   const findings = [];
   const lines = sourceCode.split(/\r?\n/);
+
+  const lineOf = (idx) => sourceCode.slice(0, idx).split(/\r?\n/).length;
+  for (const rule of CONTENT_RULES) {
+    rule.re.lastIndex = 0;
+    let m;
+    while ((m = rule.re.exec(sourceCode)) !== null) {
+      findings.push({
+        name: rule.id,
+        type: 'secret',
+        ecosystem: 'secrets',
+        file: filePath,
+        line: lineOf(m.index),
+        raw: rule.preview(m),
+        status: 'LEAK',
+        risk: 'CRITICAL',
+        exists: null,
+        message: `Possible ${rule.label} committed to source. Rotate this credential immediately.`
+      });
+    }
+  }
 
   for (let li = 0; li < lines.length; li++) {
     const text = lines[li];

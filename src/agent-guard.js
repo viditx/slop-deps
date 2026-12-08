@@ -40,8 +40,14 @@ export function updateAgentSystemInstructions(targetDir = process.cwd(), blocked
       const startIdx = content.indexOf(GUARD_START);
       const endIdx = content.indexOf(GUARD_END);
 
-      if (startIdx !== -1 && endIdx !== -1) {
+      if (startIdx !== -1 && endIdx !== -1 && endIdx > startIdx) {
         content = content.slice(0, startIdx) + newBlock + content.slice(endIdx + GUARD_END.length);
+      } else if (startIdx !== -1) {
+        // Orphan start marker (hand-edited file): the old block ran to EOF.
+        content = `${content.slice(0, startIdx).trimEnd()}\n\n${newBlock}\n`;
+      } else if (endIdx !== -1) {
+        // Orphan end marker: drop it instead of stacking a second guard block.
+        content = `${content.slice(0, endIdx).trimEnd()}\n\n${newBlock}\n`;
       } else {
         content = `${content.trim()}\n\n${newBlock}\n`;
       }

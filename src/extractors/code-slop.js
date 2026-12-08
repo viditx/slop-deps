@@ -9,14 +9,16 @@ const ELLIPSIS_WORDS_RE = /(?:rest\s+of\s+(?:the\s+)?(?:code|implementation)|rem
 
 // Reserved word: only a statement (or a label/property, excluded below).
 const DEBUGGER_RE = /(?<![.\w$])debugger\s*;?(?![\w$:])/;
-const RAISE_NIE_RE = /\braise\s+notimplementederror\b/i;
+// A bare `raise NotImplementedError` is a stub; `raise NotImplementedError("…")`
+// documents an abstract method — the standard Python idiom, not slop (#41).
+const RAISE_NIE_RE = /\braise\s+notimplementederror\b(?!\s*\()/i;
 const PASS_RE = /^\s*pass\b/;
 
 const KIND_MESSAGE = {
   'todo-comment': 'Placeholder comment (TODO) left in committed code',
   'ellipsis-placeholder': 'Truncated implementation placeholder — code body omitted',
   'pass-stub': 'Stub body `pass` carrying a TODO marker — not implemented',
-  'not-implemented': '`raise NotImplementedError` — unimplemented code path',
+  'not-implemented': 'Bare `raise NotImplementedError` — unimplemented code path',
   'debugger': '`debugger` statement committed — halts execution when devtools are open'
 };
 

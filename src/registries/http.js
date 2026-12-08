@@ -2,7 +2,9 @@
 // Features: bounded concurrency (<=8), stable User-Agent, exponential backoff
 // on 429/5xx, Retry-After compliance, request timeouts, and wall-time caps.
 
-export const USER_AGENT = 'slop-deps/0.0.5';
+import { VERSION } from '../version.js';
+
+export const USER_AGENT = `slop-deps/${VERSION}`;
 
 const MAX_CONCURRENCY = 8;
 let activeRequests = 0;
@@ -24,6 +26,17 @@ function releaseSlot() {
     activeRequests++;
     const next = queue.shift();
     next();
+  }
+}
+
+// Release the socket of a response we are not going to read. With undici an
+// unconsumed body keeps the connection occupied until GC, which stalls a scan
+// that probes hundreds of 404s or rides out a 429 storm.
+export function discardBody(res) {
+  try {
+    res?.body?.cancel?.()?.catch?.(() => {});
+  } catch {
+    // body already consumed, locked or cancelled
   }
 }
 
@@ -67,12 +80,19 @@ export async function fetchWithRetry(
         const isRetryable = status === 429 || (status >= 500 && status <= 504);
 
         if (isRetryable && attempt <= maxRetries) {
+          discardBody(response);
           let delayMs = initialDelayMs * Math.pow(2, attempt - 1);
           const retryAfter = response.headers.get('retry-after');
           if (retryAfter) {
             const parsed = parseInt(retryAfter, 10);
             if (!isNaN(parsed) && parsed > 0) {
               delayMs = Math.min(parsed * 1000, 3000); // cap to 3s for responsiveness
+            } else {
+              // Retry-After may also be an HTTP-date (#36)
+              const when = new Date(retryAfter).getTime();
+              if (!isNaN(when)) {
+                delayMs = Math.min(Math.max(0, when - Date.now()), 3000);
+              }
             }
           }
           await new Promise(r => setTimeout(r, delayMs));

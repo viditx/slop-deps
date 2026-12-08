@@ -23,6 +23,8 @@ export function printResults(findings, stats) {
     return;
   }
 
+  // findings are per occurrence now; stats.packages stays the probed-package count
+  const pkgCount = stats.packages ?? stats.total;
   const critical = findings.filter(f => f.risk === 'CRITICAL');
   const high = findings.filter(f => f.risk === 'HIGH');
   const warn = findings.filter(f => f.risk === 'WARN');
@@ -63,9 +65,24 @@ export function printResults(findings, stats) {
   }
 
   if (parts.length > 0) {
-    console.log(`  ${parts.join(', ')} (${stats.total} packages checked)\n`);
+    console.log(`  ${parts.join(', ')} (${pkgCount} packages checked, ${stats.total} finding${stats.total === 1 ? '' : 's'})\n`);
   } else {
-    console.log(`  ${c.green}✔${c.reset} All ${stats.total} packages verified on registry.\n`);
+    console.log(`  ${c.green}✔${c.reset} All ${pkgCount} packages verified on registry.\n`);
+  }
+
+  // Lookalike notes on CLEAN findings (#37): "closely resembles X" hints only
+  // reached JSON output before — surface them in the human report too.
+  const notes = clean.filter(f => f.message && /resembles|verify this/i.test(f.message));
+  if (notes.length > 0) {
+    console.log(`  ${c.yellow}▲ Notes${c.reset} (verified, but worth a look):`);
+    const seenNotes = new Set();
+    for (const n of notes) {
+      const key = `${n.name}|${n.message}`;
+      if (seenNotes.has(key)) continue;
+      seenNotes.add(key);
+      console.log(`    ${n.name} (${n.ecosystem}) — ${n.message}`);
+    }
+    console.log('');
   }
 }
 

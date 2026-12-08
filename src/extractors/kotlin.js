@@ -14,7 +14,9 @@ const GRADLE_CORE_PLUGINS = new Set([
 
 const CONFIG_PREFIX = /^\s*(?:[a-zA-Z0-9_]+\.)?(implementation|api|compileOnly|runtimeOnly|testImplementation|testCompileOnly|testRuntimeOnly|androidTestImplementation|androidTestCompileOnly|kapt|ksp|annotationProcessor|classpath|debugImplementation|releaseImplementation|compile|runtime)\b/i;
 
-const STRING_DEP_REGEX = /(?:platform|enforcedPlatform)?\s*\(?\s*['"]([a-zA-Z0-9_.-]+:[a-zA-Z0-9_.-]+(?::[a-zA-Z0-9_.-]+)?)['"]/g;
+// Version segments may be Gradle interpolations ("$ver", "${versions.foo}")
+// or carry classifiers ("g:a:1.0:sources") — both must still yield g:a (#31).
+const STRING_DEP_REGEX = /(?:platform|enforcedPlatform)?\s*\(?\s*['"]([a-zA-Z0-9_.-]+:[a-zA-Z0-9_.-]+(?::[a-zA-Z0-9_.${}-]+)?)['"]/g;
 const NAMED_DEP_REGEX = /group\s*[:=]\s*['"]([a-zA-Z0-9_.-]+)['"]\s*,\s*name\s*[:=]\s*['"]([a-zA-Z0-9_.-]+)['"]/g;
 const PLUGIN_REGEX = /id\s*(?:\(\s*|\s+)['"]([a-zA-Z0-9_.-]+)['"]/g;
 
@@ -63,8 +65,8 @@ export function extractGradleDependencies(source, filePath = 'build.gradle.kts')
       const pluginId = pMatch[1].trim();
       if (!GRADLE_CORE_PLUGINS.has(pluginId.toLowerCase()) && pluginId.includes('.')) {
         const coord = `${pluginId}:${pluginId}.gradle.plugin`;
-        if (!packages.has(coord)) {
-          packages.set(coord, {
+        if (coord) {
+          packages.set(packages.size, {
             name: coord,
             pluginId,
             isPlugin: true,
@@ -87,8 +89,8 @@ export function extractGradleDependencies(source, filePath = 'build.gradle.kts')
         const group = namedMatch[1].trim();
         const artifact = namedMatch[2].trim();
         const coord = `${group}:${artifact}`;
-        if (!packages.has(coord)) {
-          packages.set(coord, {
+        if (coord) {
+          packages.set(packages.size, {
             name: coord,
             groupId: group,
             artifactId: artifact,
@@ -113,8 +115,8 @@ export function extractGradleDependencies(source, filePath = 'build.gradle.kts')
             if (group === 'project' || group === 'file' || group === 'files') continue;
 
             const coord = `${group}:${artifact}`;
-            if (!packages.has(coord)) {
-              packages.set(coord, {
+            if (coord) {
+              packages.set(packages.size, {
                 name: coord,
                 groupId: group,
                 artifactId: artifact,
@@ -158,8 +160,8 @@ export function extractLibsVersionsToml(source, filePath = 'gradle/libs.versions
       if (strMatch) {
         const parts = strMatch[1].split(':');
         const coord = `${parts[0]}:${parts[1]}`;
-        if (!packages.has(coord)) {
-          packages.set(coord, {
+        if (coord) {
+          packages.set(packages.size, {
             name: coord,
             groupId: parts[0],
             artifactId: parts[1],
@@ -177,8 +179,8 @@ export function extractLibsVersionsToml(source, filePath = 'gradle/libs.versions
       if (moduleMatch) {
         const parts = moduleMatch[1].split(':');
         const coord = `${parts[0]}:${parts[1]}`;
-        if (!packages.has(coord)) {
-          packages.set(coord, {
+        if (coord) {
+          packages.set(packages.size, {
             name: coord,
             groupId: parts[0],
             artifactId: parts[1],
@@ -195,8 +197,8 @@ export function extractLibsVersionsToml(source, filePath = 'gradle/libs.versions
       const nameMatch = trimmed.match(/name\s*=\s*['"]([a-zA-Z0-9_.-]+)['"]/);
       if (groupMatch && nameMatch) {
         const coord = `${groupMatch[1]}:${nameMatch[1]}`;
-        if (!packages.has(coord)) {
-          packages.set(coord, {
+        if (coord) {
+          packages.set(packages.size, {
             name: coord,
             groupId: groupMatch[1],
             artifactId: nameMatch[1],
@@ -213,8 +215,8 @@ export function extractLibsVersionsToml(source, filePath = 'gradle/libs.versions
       if (idMatch && idMatch[1].includes('.')) {
         const pluginId = idMatch[1];
         const coord = `${pluginId}:${pluginId}.gradle.plugin`;
-        if (!packages.has(coord)) {
-          packages.set(coord, {
+        if (coord) {
+          packages.set(packages.size, {
             name: coord,
             pluginId,
             isPlugin: true,
@@ -230,8 +232,8 @@ export function extractLibsVersionsToml(source, filePath = 'gradle/libs.versions
       if (strPlugin && strPlugin[1].includes('.')) {
         const pluginId = strPlugin[1];
         const coord = `${pluginId}:${pluginId}.gradle.plugin`;
-        if (!packages.has(coord)) {
-          packages.set(coord, {
+        if (coord) {
+          packages.set(packages.size, {
             name: coord,
             pluginId,
             isPlugin: true,
@@ -265,9 +267,9 @@ export function extractPomXml(source, filePath = 'pom.xml') {
       if (group.startsWith('$') || artifact.startsWith('$')) continue;
 
       const coord = `${group}:${artifact}`;
-      if (!packages.has(coord)) {
+      if (coord) {
         const line = source.slice(0, match.index).split('\n').length;
-        packages.set(coord, {
+        packages.set(packages.size, {
           name: coord,
           groupId: group,
           artifactId: artifact,
@@ -300,8 +302,8 @@ export function extractKotlinScriptDependsOn(source, filePath = '') {
         const group = parts[0].trim();
         const artifact = parts[1].trim();
         const coord = `${group}:${artifact}`;
-        if (!packages.has(coord)) {
-          packages.set(coord, {
+        if (coord) {
+          packages.set(packages.size, {
             name: coord,
             groupId: group,
             artifactId: artifact,

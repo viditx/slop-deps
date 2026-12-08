@@ -1,6 +1,8 @@
 // SARIF 2.1.0 output for GitHub code scanning integration.
 // Only problem findings (CRITICAL/HIGH/WARN) become results; CLEAN packages are omitted.
 
+import { VERSION } from './version.js';
+
 const RISK_TO_LEVEL = {
   CRITICAL: 'error',
   HIGH: 'warning',
@@ -35,7 +37,11 @@ export function toSarif(findings) {
     const location = finding.file
       ? [{
           physicalLocation: {
-            artifactLocation: { uri: finding.file.replace(/\\/g, '/') },
+            artifactLocation: {
+              // SARIF URIs must be valid URIs: percent-encode spaces and
+              // other reserved characters per path segment (#43)
+              uri: finding.file.replace(/\\/g, '/').split('/').map(encodeURIComponent).join('/')
+            },
             ...(finding.line ? { region: { startLine: finding.line } } : {})
           }
         }]
@@ -64,7 +70,7 @@ export function toSarif(findings) {
           driver: {
             name: 'slop-deps',
             informationUri: 'https://github.com/viditx/slop-deps',
-            version: '0.0.5',
+            version: VERSION,
             rules: RULES.filter(r => usedRules.has(r.id)).map(r => ({
               id: r.id,
               shortDescription: { text: r.short },

@@ -19,7 +19,7 @@ Windows standalone binary `slopdeps-installer.exe` is also available on [Release
 [![npm version](https://img.shields.io/npm/v/slop-deps?color=cb3837)](https://www.npmjs.com/package/slop-deps)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 [![Dependencies: Zero](https://img.shields.io/badge/Dependencies-0-success.svg)](package.json)
-[![Tests: 99 Passing](https://img.shields.io/badge/Tests-99%2F99%20PASS-brightgreen.svg)](test/run-tests.js)
+[![Tests: 112 Passing](https://img.shields.io/badge/Tests-112%2F112%20PASS-brightgreen.svg)](test/run-tests.js)
 [![Node.js: >=18](https://img.shields.io/badge/Node.js-%3E%3D18-brightgreen.svg)](https://nodejs.org)
 
 ```text
@@ -242,7 +242,7 @@ Windows release binaries (`slopdeps-installer.exe`) are currently self-distribut
 
 - **Human-Directed Architecture:** Threat modeling, scanner scope, and fail-closed exit contracts defined by Vidit.
 - **AI Agent Execution:** 100% of commits, AST lexers, registry clients, and CI workflows implemented by AI agents.
-- **Verification Over Trust:** Zero code accepted without passing the automated 96-test deterministic regression suite and zero-runtime-dependency CI invariant.
+- **Verification Over Trust:** Zero code accepted without passing the automated 112-test deterministic regression suite and zero-runtime-dependency CI invariant.
 - **Red-Team Hardened:** Subjected to 3 rounds of adversarial audits to eliminate parser blindspots, TOML escapes, and secret leakage.
 - **Native Windows Release:** Inno Setup 6 installer with verified PE resource headers and SHA-256 release checksums.
 
@@ -250,8 +250,7 @@ Windows release binaries (`slopdeps-installer.exe`) are currently self-distribut
 
 ## My note (written by me)
 
-hey there, this is vidit i like typing too much so the actual story behind this was one day i was working on my assignments then i saw my ai agent antigravity idle and i was like u lazy shit build something for me he said tell me what to build i got  frustrated by him after all tho 
-then i went to zcode devday offer which i claimed i used it for the first time and then showed the code to antigravity antigravity showed brooo fake packages. then i ran antigravity and said broo i need solution for this and then i named it slop deps( ai slop dependencies) then i made this in 2 weeks yes 2 weeks i went to claude he told me 4.5/10 and then i went to z.ai yes the one who is best in cybersecurity i guess. he checked fixed it and done. i know this is not an actual product to be sold i might launch a skill to stop the hallucinated packages so be ready give me ratings here  
+slop-deps started as a throwaway weekend build: my AI agent kept inventing packages that do not exist, so I made a scanner that proves it. Two weeks later it became this. If it saved you from a fake dependency, drop a rating.
 
 👉 **[Rate slop-deps & Drop Feedback](https://slop-deps.pages.dev/feedback.html)**
 

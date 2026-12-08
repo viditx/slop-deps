@@ -1,7 +1,7 @@
 import { resolvePyPiDistributionName } from '../pypi-map.js';
 import { findTyposquatCandidate, typosquatSuggestion } from '../typosquat.js';
 import { cacheGet, cacheSet } from './cache.js';
-import { fetchWithRetry } from './http.js';
+import { fetchWithRetry, discardBody } from './http.js';
 
 const CACHE = new Map();
 const IN_FLIGHT = new Map();
@@ -41,6 +41,7 @@ export async function checkPyPiPackage(pkgName) {
       const res = await fetchWithRetry(url);
 
       if (res.status === 404) {
+        discardBody(res);
         const suggestion = typosquatSuggestion(distName.toLowerCase(), 'pypi');
         return {
           name: pkgName,
@@ -57,6 +58,7 @@ export async function checkPyPiPackage(pkgName) {
       }
 
       if (!res.ok) {
+        discardBody(res);
         return {
           name: pkgName,
           resolvedDist: distName,

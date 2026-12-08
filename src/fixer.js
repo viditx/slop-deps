@@ -13,6 +13,16 @@ import { checkMavenPackage } from './registries/maven.js';
 
 const SYSTEM = `You fix broken package imports in source code. The scanner found imports referencing packages that do not exist on the registry (AI hallucinations) or that typosquat popular packages. For each finding, return the corrected import line: keep the language, style and named bindings identical, only change the package specifier to the real package the code clearly intended. If no real package plausibly matches, set "new" to null. Respond ONLY with a JSON array, no prose, no code fences.`;
 
+// Findings --fix may hand to the AI provider. Leaked credentials and code slop
+// are never fixable: shipping a secret's file/line/note to a third-party
+// endpoint is a disclosure, and a stub marker has no specifier to repair.
+export function selectFixableFindings(findings) {
+  return findings.filter(
+    f => f.type !== 'secret' && f.type !== 'code-slop'
+      && (f.risk === 'CRITICAL' || f.risk === 'HIGH') && f.file && f.raw
+  );
+}
+
 export function buildUserPrompt(targetDir, findings) {
   const payload = findings.map(f => ({
     file: f.file,
@@ -169,16 +179,17 @@ export async function applyFixes(targetDir, fixes, { dryRun = false, verifyRepla
       continue;
     }
 
-    // Guard .bak path against pre-existing symlinks
+    // The backup destination must be absent or a plain file. A symlink — or a
+    // directory squatting on the .bak name — would read as "backup exists"
+    // while nothing is actually preserved.
     const bakPath = `${abs}.slop-deps.bak`;
-    try {
-      const bakStat = await fs.lstat(bakPath).catch(() => null);
-      if (bakStat && bakStat.isSymbolicLink()) {
-        for (const fx of fileFixes) results.push({ ...fx, applied: false, reason: 'rejected: backup destination is a symlink' });
-        continue;
-      }
-    } catch {
-      // ignore
+    const bakStat = await fs.lstat(bakPath).catch(() => null);
+    if (bakStat && (bakStat.isSymbolicLink() || !bakStat.isFile())) {
+      const reason = bakStat.isSymbolicLink()
+        ? 'rejected: backup destination is a symlink'
+        : 'rejected: backup destination exists and is not a regular file';
+      for (const fx of fileFixes) results.push({ ...fx, applied: false, reason });
+      continue;
     }
 
     let content;
@@ -194,6 +205,10 @@ export async function applyFixes(targetDir, fixes, { dryRun = false, verifyRepla
     const fileResults = [];
 
     for (const fx of fileFixes) {
+      if (!fx.old.trim()) {
+        fileResults.push({ ...fx, applied: false, reason: 'rejected: empty original line' });
+        continue;
+      }
       const idx = fx.line && fx.line >= 1 && fx.line <= lines.length ? fx.line - 1
         : lines.findIndex(l => l.includes(fx.old));
       if (idx === -1 || !lines[idx] || !lines[idx].includes(fx.old.trim().slice(0, 20))) {
@@ -201,7 +216,9 @@ export async function applyFixes(targetDir, fixes, { dryRun = false, verifyRepla
         continue;
       }
       const before = lines[idx];
-      const after = before.replace(fx.old, fx.new);
+      // Function replacer: a string replacement expands `$&`, `$1`, `$'` in the
+      // model-supplied line, which would smuggle text past isSafeReplacement().
+      const after = before.replace(fx.old, () => fx.new);
       if (!isSafeReplacement(before, after, relFile)) {
         fileResults.push({ ...fx, applied: false, reason: 'rejected: only the package specifier may change (possible injection)' });
         continue;
@@ -211,9 +228,15 @@ export async function applyFixes(targetDir, fixes, { dryRun = false, verifyRepla
         continue;
       }
       if (verifyReplacement) {
-        const eco = (relFile.endsWith('.py') || relFile.endsWith('.pyi') || relFile.endsWith('requirements.txt')) ? 'pypi'
-          : relFile.endsWith('.rs') ? 'cargo'
-          : (relFile.endsWith('.gradle.kts') || relFile.endsWith('.gradle') || relFile.endsWith('.xml') || relFile.endsWith('.kt') || relFile.endsWith('.kts')) ? 'maven'
+        const lowerRel = relFile.toLowerCase();
+        const base = path.basename(lowerRel);
+        // Manifest-aware ecosystem: pyproject.toml / Cargo.toml must verify
+        // against their own registries, not npm (#8)
+        const eco = /\.pyi?$/.test(lowerRel)
+          || /(?:^|[\\/])(?:requirements|constraints)(?:[-.][^\\/]*)?\.txt$/.test(lowerRel)
+          || base === 'pyproject.toml' || base === 'pipfile' || base === 'setup.cfg' || base === 'setup.py' ? 'pypi'
+          : lowerRel.endsWith('.rs') || base === 'cargo.toml' ? 'cargo'
+          : /\.(?:gradle|gradle\.kts|xml|kt|kts)$/.test(lowerRel) ? 'maven'
           : 'npm';
         const cand = extractReplacementPackage(after, relFile);
         if (cand) {
@@ -248,13 +271,31 @@ export async function applyFixes(targetDir, fixes, { dryRun = false, verifyRepla
     results.push(...fileResults);
 
     if (changed > 0 && !dryRun) {
-      // Keep the FIRST backup only: flag 'wx' fails (EEXIST) if a .bak already exists
-      await fs.writeFile(bakPath, content, { encoding: 'utf-8', flag: 'wx' }).catch(() => {});
+      // Keep the FIRST backup only: flag 'wx' fails (EEXIST) if a .bak already
+      // exists. Any other failure means the source would be rewritten with no
+      // backup at all, so abort this file instead of destroying the original.
+      try {
+        await fs.writeFile(bakPath, content, { encoding: 'utf-8', flag: 'wx' });
+      } catch (err) {
+        if (err.code !== 'EEXIST') {
+          for (const r of fileResults) {
+            if (r.applied) {
+              r.applied = false;
+              r.reason = `rejected: backup could not be written (${err.code || err.message})`;
+            }
+          }
+          continue;
+        }
+      }
 
-      // Atomic write via temp file + rename with rollback
+      // Atomic write via temp file + rename with rollback; rename drops the
+      // original mode, so re-apply it (a 755 script must stay executable)
+      let mode = null;
+      try { mode = (await fs.stat(abs)).mode & 0o777; } catch {}
       const tmpPath = `${abs}.tmp.${Date.now()}.${Math.random().toString(36).slice(2)}`;
       try {
         await fs.writeFile(tmpPath, lines.join('\n'), 'utf-8');
+        if (mode !== null) await fs.chmod(tmpPath, mode).catch(() => {});
         await fs.rename(tmpPath, abs);
       } catch (writeErr) {
         await fs.unlink(tmpPath).catch(() => {});

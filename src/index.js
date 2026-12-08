@@ -4,6 +4,7 @@ import { spawnSync } from 'child_process';
 import { extractJsImports } from './extractors/js-ts.js';
 import { extractPythonImports } from './extractors/python.js';
 import { extractRustUses } from './extractors/rust.js';
+import { collectRustModDeclarations, isLocalRustModule } from './extractors/rust.js';
 import { extractPackageJson, extractRequirementsTxt, extractPyProjectToml, extractSetupCfg, extractPipfile, extractSetupPy, extractCargoToml, extractDenoJson } from './extractors/manifests.js';
 import { isBuiltin, extendBuiltins } from './builtins.js';
 import { checkNpmPackage } from './registries/npm.js';
@@ -15,22 +16,38 @@ import { extractCodeSlop } from './extractors/code-slop.js';
 import { scanSecrets } from './extractors/secrets.js';
 import { cacheGet, cacheFlush } from './registries/cache.js';
 import { addPopularEntries, isPopularPackage } from './typosquat.js';
-import { extendImportMap } from './pypi-map.js';
+import { extendImportMap, resolvePyPiDistributionName } from './pypi-map.js';
 import { redactSecrets } from './redact.js';
 
-const IGNORED_DIRS = new Set([
-  'node_modules', '.git', 'dist', 'build', '.next', '.nuxt',
-  'out', 'coverage', '.cache', 'env', '.env', 'venv', '.venv',
+// Dev/build machinery that is never source code: skipped at ANY depth.
+const ALWAYS_IGNORED_DIRS = new Set([
+  'node_modules', '.git', '__pycache__', '.next', '.nuxt',
+  'coverage', '.cache', '.env', 'venv', '.venv',
   '.tox', '.nox', '.pytest_cache', '.mypy_cache', '.ruff_cache',
   '.svelte-kit', '.astro', '.output', '.turbo', '.parcel-cache',
-  'site-packages', '__pycache__', '.idea', '.vscode', '.gradle',
+  'site-packages', '.idea', '.vscode', '.gradle',
+  // VitePress build/theme tool dir: its theme code resolves custom aliases
+  // from the vitepress config (not tsconfig), which a static scan cannot
+  // follow — scanning it only manufactures false hallucinations.
+  '.vitepress'
+]);
+
+// Ambiguous names that ARE legitimate source directories in nested trees
+// (src/build, src/out, src/env, src/windows): only skipped at the scan root,
+// where they can only be tool/build output.
+const ROOT_ONLY_IGNORED_DIRS = new Set([
+  'dist', 'build', 'out', 'env',
   'appdata', 'application data', 'local settings', 'cookies',
   'nethood', 'printhood', 'recent', 'sendto', 'start menu',
   'templates', 'system volume information', '$recycle.bin',
   'program files', 'program files (x86)', 'programdata', 'windows'
 ]);
 
-const SUPPORTED_EXTS = new Set(['.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.py', '.pyi', '.rs', '.kt', '.kts', '.gradle']);
+// Single-file components are first-class scan targets: the source branch below
+// and cleanPackageName() already handle them (SvelteKit `$lib`, Nuxt `~~`), but
+// the traversal never collected them, so every .vue/.svelte/.astro import was
+// silently skipped.
+const SUPPORTED_EXTS = new Set(['.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.vue', '.svelte', '.astro', '.py', '.pyi', '.rs', '.kt', '.kts', '.gradle']);
 const CODE_SLOP_JS_EXTS = new Set(['.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.rs', '.kt', '.kts', '.gradle']);
 const CODE_SLOP_PY_EXTS = new Set(['.py', '.pyi']);
 const SUPPORTED_MANIFESTS = new Set([
@@ -64,7 +81,8 @@ async function mapConcurrent(items, limit, fn) {
   return results;
 }
 
-async function getFilesRecursively(dir, fileList = [], dirNames = null, rootDir = dir, errors = [], includeEnvFiles = false) {
+async function getFilesRecursively(dir, fileList = [], dirNames = null, rootDir = dir, errors = [], includeEnvFiles = false, localNodeModules = null) {
+  if (localNodeModules === null) localNodeModules = new Set();
   let entries;
   try {
     entries = await fs.readdir(dir, { withFileTypes: true });
@@ -75,12 +93,43 @@ async function getFilesRecursively(dir, fileList = [], dirNames = null, rootDir 
 
   for (const entry of entries) {
     const lowerName = entry.name.toLowerCase();
-    if (entry.isDirectory() && IGNORED_DIRS.has(lowerName)) continue;
+    const isNodeModules = entry.isDirectory() && lowerName === 'node_modules';
+    // node_modules is not traversed for sources, but ANY node_modules dir at
+    // any depth physically satisfies imports from it (vite nested test
+    // fixtures). Record its direct children as locally-present packages.
+    if (isNodeModules) {
+      try {
+        const nmEntries = await fs.readdir(path.join(dir, entry.name), { withFileTypes: true });
+        for (const nm of nmEntries) {
+          if (nm.name.startsWith('.')) continue;
+          if (nm.name.startsWith('@')) {
+            try {
+              const scopeEntries = await fs.readdir(path.join(dir, entry.name, nm.name), { withFileTypes: true });
+              for (const sub of scopeEntries) {
+                if (sub.isDirectory()) {
+                  localNodeModules.add(`${nm.name}/${sub.name}`.toLowerCase());
+                }
+              }
+            } catch {}
+          } else {
+            localNodeModules.add(nm.name.toLowerCase());
+          }
+        }
+      } catch {}
+      continue;
+    }
+    if (entry.isDirectory()) {
+      if (ALWAYS_IGNORED_DIRS.has(lowerName)) continue;
+      // Ambiguous names only block at the scan root: nested `src/build`,
+      // `src/out`, `src/env` and friends are real source trees, not output.
+      if (ROOT_ONLY_IGNORED_DIRS.has(lowerName) && dir === rootDir) continue;
+    }
     const fullPath = path.join(dir, entry.name);
 
     try {
       if (entry.isDirectory()) {
-        if (entry.name.startsWith('.') && fullPath !== rootDir) continue;
+        // Unknown hidden directories below the root are scanned (`.storybook`,
+        // `.husky` hold real code); known cache dirs were handled above.
         if (dirNames) {
           const rel = path.relative(rootDir, fullPath).replace(/\\/g, '/').toLowerCase();
           dirNames.add(rel);
@@ -89,7 +138,7 @@ async function getFilesRecursively(dir, fileList = [], dirNames = null, rootDir 
             dirNames.add(lowerName);
           }
         }
-        await getFilesRecursively(fullPath, fileList, dirNames, rootDir, errors, includeEnvFiles);
+        await getFilesRecursively(fullPath, fileList, dirNames, rootDir, errors, includeEnvFiles, localNodeModules);
       } else if (entry.isFile()) {
         if (isSupportedFile(entry.name) || (includeEnvFiles && lowerName.startsWith('.env'))) {
           fileList.push(fullPath);
@@ -104,23 +153,47 @@ async function getFilesRecursively(dir, fileList = [], dirNames = null, rootDir 
   return fileList;
 }
 
+function parseJsonc(raw) {
+  // tsconfig files are JSONC: comments are legal, and so are trailing commas
+  // (#19) — both must be stripped before JSON.parse.
+  const clean = String(raw)
+    .replace(/\/\*[\s\S]*?\*\/|([^:\\]|^)\/\/.*$/gm, '$1')
+    .replace(/,(\s*[}\]])/g, '$1');
+  return JSON.parse(clean);
+}
+
 async function loadPathAliases(targetDir) {
   const aliases = new Set();
   const configs = ['tsconfig.json', 'jsconfig.json', 'tsconfig.base.json', 'tsconfig.app.json'];
+
+  const collectFrom = (parsed, configDir, depth) => {
+    if (!parsed || typeof parsed !== 'object' || depth > 5) return;
+    // `extends` chains (#19): the base config may hold the real paths mapping
+    const ext = parsed.extends;
+    if (typeof ext === 'string') {
+      try {
+        const extPath = ext.startsWith('.') ? path.resolve(configDir, ext) : null;
+        if (extPath && existsSync(extPath)) {
+          const baseParsed = parseJsonc(fs.readFileSync(extPath, 'utf-8'));
+          collectFrom(baseParsed, path.dirname(extPath), depth + 1);
+        }
+      } catch {}
+    }
+    const paths = parsed.compilerOptions?.paths;
+    if (paths && typeof paths === 'object') {
+      for (const aliasKey of Object.keys(paths)) {
+        const cleanKey = aliasKey.replace(/\*$/, '').replace(/\/$/, '').trim();
+        if (cleanKey) aliases.add(cleanKey.toLowerCase());
+      }
+    }
+  };
 
   for (const cfg of configs) {
     try {
       const fullPath = path.join(targetDir, cfg);
       const raw = await fs.readFile(fullPath, 'utf-8');
-      const cleanJson = raw.replace(/\/\*[\s\S]*?\*\/|([^:]|^)\/\/.*$/gm, '$1');
-      const parsed = JSON.parse(cleanJson);
-      const paths = parsed.compilerOptions?.paths;
-      if (paths && typeof paths === 'object') {
-        for (const aliasKey of Object.keys(paths)) {
-          const cleanKey = aliasKey.replace(/\*$/, '').replace(/\/$/, '').trim();
-          if (cleanKey) aliases.add(cleanKey.toLowerCase());
-        }
-      }
+      const parsed = parseJsonc(raw);
+      collectFrom(parsed, targetDir, 0);
 
       const baseUrl = parsed.compilerOptions?.baseUrl;
       if (baseUrl && typeof baseUrl === 'string') {
@@ -236,6 +309,11 @@ export async function scanDirectory(targetDir = process.cwd(), options = {}) {
   const stagedFilter = options.stagedFiles || null;
 
   const rc = options.allowConfig !== false ? await loadRcConfig(targetDir) : null;
+  // Per-package suppression (#25): "ignore": ["pkg", "@scope/b"] in
+  // .slopdepsrc.json. Dependency findings only — secrets/code-slop sentinels
+  // can never be silenced this way.
+  const ignoreList = new Set((rc?.ignore && Array.isArray(rc.ignore) ? rc.ignore : [])
+    .map(s => String(s).trim().toLowerCase()).filter(Boolean));
   const sentinelRc = rc ?? (options.loadSentinelProfile === true ? await loadSentinelProfile(targetDir) : null);
   const privateScopes = await loadPrivateScopes(targetDir, rc);
 
@@ -249,7 +327,8 @@ export async function scanDirectory(targetDir = process.cwd(), options = {}) {
   const dirNames = new Set();
   const traversalErrors = [];
   const scanWarnings = [];
-  const allFiles = await getFilesRecursively(targetDir, [], dirNames, targetDir, traversalErrors, sentinelScan?.secrets === true);
+  const localNodeModules = new Set();
+  const allFiles = await getFilesRecursively(targetDir, [], dirNames, targetDir, traversalErrors, sentinelScan?.secrets === true, localNodeModules);
   const pathAliases = await loadPathAliases(targetDir);
 
   for (const file of allFiles) {
@@ -262,13 +341,77 @@ export async function scanDirectory(targetDir = process.cwd(), options = {}) {
 
   // Monorepo workspace packages and local Python modules
   const localWorkspacePackages = new Set();
-  const localPyModules = new Set();
+  // Local Python modules. Two trust levels (#33):
+  // - localPyGlobal: package dirs (__init__.py), manifest-declared names and
+  //   runtime-created test modules — importable via sys.path tricks, trusted
+  //   repo-wide (the F-18/F-19 real-world cases).
+  // - localPyScoped: plain module FILES — scoped to their defining directory,
+  //   because an empty fake_pkg.py anywhere used to whitelist `import
+  //   fake_pkg` across the whole repo (the #33 evasion).
+  const localPyGlobal = new Set();
+  const localPyScoped = new Map();
+  const addLocalPyModule = (name, definingFile, global_ = false) => {
+    if (!name) return;
+    const key = String(name).toLowerCase();
+    if (global_) {
+      localPyGlobal.add(key);
+      return;
+    }
+    if (!localPyScoped.has(key)) localPyScoped.set(key, new Set());
+    if (definingFile) localPyScoped.get(key).add(path.resolve(targetDir, path.dirname(definingFile)));
+  };
+  // Rust module declarations found in scanned .rs files (`mod x;` -> x.rs
+  // sibling). Keys are lowercase module names; localness is confirmed per-ref
+  // against the declaring file's directory in the filter pass below.
+  const rustModDeclarations = new Map();
+  // Maven reactor module artifactIds + module dir names (F-04)
+  const localMavenArtifacts = new Set();
 
   for (const file of allFiles) {
     if (file.toLowerCase().endsWith('.py') || file.toLowerCase().endsWith('.pyi')) {
-      localPyModules.add(path.basename(file).replace(/\.pyi?$/i, '').toLowerCase());
+      addLocalPyModule(path.basename(file).replace(/\.pyi?$/i, ''), file);
     }
   }
+
+  // Python src-layout (F-18): `src/task_app/...` packages are imported by
+  // their directory name. Any top-level dir under src/ behaves like a local
+  // package. Also: any directory containing __init__.py anywhere in the tree
+  // is a real local Python package.
+  for (const file of allFiles) {
+    if (file.toLowerCase().endsWith('__init__.py')) {
+      const pkgDir = path.dirname(file);
+      const pkgName = path.basename(pkgDir).toLowerCase();
+      if (pkgName && pkgName !== 'src') addLocalPyModule(pkgName, file, true);
+      if (path.basename(path.dirname(pkgDir)).toLowerCase() === 'src') {
+        addLocalPyModule(pkgName, file, true);
+      }
+    }
+  }
+
+  // node_modules presence (F-09): a package importable in the tree because it
+  // is physically installed under node_modules/ (at ANY depth — vite nests
+  // test fixtures deeply) is not a hallucination. localNodeModules is filled
+  // by getFilesRecursively above; merge it here, after the set is declared.
+  for (const nmName of localNodeModules) localWorkspacePackages.add(nmName);
+
+  // Test-created Python modules (flask real-world): a test that does
+  // `(tmp / "name.py").write_text(...)` and later `from name import app`
+  // references a module that only exists at test runtime. A quoted
+  // `<ident>.py` string literal appearing anywhere in a scanned Python file
+  // marks that name as a locally-created module, not a PyPI hallucination.
+  const pyModuleCreateRe = /["']([a-zA-Z_][a-zA-Z0-9_]*)\.py["']/g;
+
+  // Per-line suppression (#25): a line carrying the `slop-deps-ignore` marker
+  // (// or # comment) drops its own dependency refs — the escape hatch that
+  // keeps --strict usable without `git commit --no-verify`.
+  const filterIgnoredLines = (refs, content) => {
+    if (!content.includes('slop-deps-ignore')) return refs;
+    const srcLines = content.split(/\r?\n/);
+    return refs.filter(r => {
+      const lineText = srcLines[(r.line || 1) - 1] || '';
+      return !lineText.includes('slop-deps-ignore');
+    });
+  };
 
   const packageReferences = [];
 
@@ -301,6 +444,32 @@ export async function scanDirectory(targetDir = process.cwd(), options = {}) {
           localWorkspacePackages.add(parsed.name.toLowerCase());
           if (parsed.name.startsWith('@')) {
             privateScopes.add(parsed.name.split('/')[0].toLowerCase());
+          }
+        }
+        // npm: alias deps (F-07): 'slash3': 'npm:slash@^3' means the import
+        // name 'slash3' resolves to a real registry package under a different
+        // name. The alias key is local, not a hallucinated package.
+        // file: deps (F-10): the dep key maps to a local folder; the folder's
+        // real package name may differ, so the KEY is what imports resolve to.
+        // browser:false (F-11): a bundler removes the module entirely, so
+        // importing it is intentional and must not be a hallucination probe.
+        for (const depField of ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies']) {
+          const deps = parsed[depField];
+          if (!deps || typeof deps !== 'object') continue;
+          for (const [depName, spec] of Object.entries(deps)) {
+            if (typeof spec !== 'string') continue;
+            const trimmedSpec = spec.trim();
+            if (trimmedSpec.startsWith('npm:') || trimmedSpec.startsWith('file:') || trimmedSpec.startsWith('link:')) {
+              localWorkspacePackages.add(depName.toLowerCase());
+            }
+          }
+        }
+        const browserField = parsed.browser;
+        if (typeof browserField === 'object' && browserField !== null) {
+          for (const [mod, mapped] of Object.entries(browserField)) {
+            if (mapped === false && typeof mod === 'string' && !mod.startsWith('./') && !mod.startsWith('/')) {
+              localWorkspacePackages.add(mod.toLowerCase());
+            }
           }
         }
       } catch {}
@@ -336,6 +505,20 @@ export async function scanDirectory(targetDir = process.cwd(), options = {}) {
               privateScopes.add(parsed.name.split('/')[0].toLowerCase());
             }
           }
+          // Import-map entries (F-13): keys mapping to jsr:/https:/data:/cdn
+          // specifiers resolve locally via the map — the alias name must not
+          // be probed against the npm registry. 'npm:' aliases stay probeable:
+          // they name a real npm package and map to a real npm package, so a
+          // finding on them is still meaningful (and the corpus check in the
+          // registry lookup handles popular ones like react).
+          const importMap = parsed.imports || parsed.scopes && Object.values(parsed.scopes).reduce((acc, s) => ({ ...acc, ...s }), {});
+          if (importMap && typeof importMap === 'object') {
+            for (const [alias, spec] of Object.entries(importMap)) {
+              if (typeof spec === 'string' && /^(jsr:|https:|data:|cdn)/.test(spec.trim())) {
+                localWorkspacePackages.add(alias.toLowerCase());
+              }
+            }
+          }
         } catch {}
         if (!isStaged) continue;
         const rel = path.relative(targetDir, file);
@@ -360,8 +543,8 @@ export async function scanDirectory(targetDir = process.cwd(), options = {}) {
       if (content !== null) {
         const nameMatch = content.match(/^\s*name\s*=\s*["']([^"']+)["']/m);
         if (nameMatch) {
-          localPyModules.add(nameMatch[1].toLowerCase().replace(/[-_]/g, '_'));
-          localPyModules.add(nameMatch[1].toLowerCase());
+          addLocalPyModule(nameMatch[1].replace(/[-_]/g, '_'), file, true);
+          addLocalPyModule(nameMatch[1], file, true);
         }
         const rel = path.relative(targetDir, file);
         packageReferences.push(...extractPyProjectToml(content, rel));
@@ -375,8 +558,8 @@ export async function scanDirectory(targetDir = process.cwd(), options = {}) {
         const nameMatch = content.match(/^\s*name\s*=\s*(.+)$/m);
         if (nameMatch) {
           const cleanName = nameMatch[1].trim().toLowerCase();
-          localPyModules.add(cleanName.replace(/[-_]/g, '_'));
-          localPyModules.add(cleanName);
+          addLocalPyModule(cleanName.replace(/[-_]/g, '_'), file, true);
+          addLocalPyModule(cleanName, file, true);
         }
         const rel = path.relative(targetDir, file);
         packageReferences.push(...extractSetupCfg(content, rel));
@@ -399,8 +582,8 @@ export async function scanDirectory(targetDir = process.cwd(), options = {}) {
         const nameMatch = content.match(/name\s*=\s*["']([^"']+)["']/);
         if (nameMatch) {
           const cleanName = nameMatch[1].trim().toLowerCase();
-          localPyModules.add(cleanName.replace(/[-_]/g, '_'));
-          localPyModules.add(cleanName);
+          addLocalPyModule(cleanName.replace(/[-_]/g, '_'), file, true);
+          addLocalPyModule(cleanName, file, true);
         }
         const rel = path.relative(targetDir, file);
         packageReferences.push(...extractSetupPy(content, rel));
@@ -413,7 +596,33 @@ export async function scanDirectory(targetDir = process.cwd(), options = {}) {
       const content = await safeReadFile(file);
       if (content !== null) {
         const rel = path.relative(targetDir, file);
-        packageReferences.push(...extractJsImports(content, rel));
+        let refs = extractJsImports(content, rel);
+        refs = filterIgnoredLines(refs, content);
+        packageReferences.push(...refs);
+        // Vite/Rollup virtual modules (vite real-world): a declared
+        // `const *_MODULE_ID = 'name'` names a module this code itself
+        // resolves — importing that name is not a registry probe. Also
+        // treat the resolving package.json's own name plus sibling files:
+        // playground test fixtures import locally-created helper names that
+        // only exist as fixture siblings.
+        const vmRe = /(?:const|let|var)\s+[A-Za-z_$][\w$]*_MODULE_ID\s*=\s*["']([^"']+)["']/g;
+        let vmMatch;
+        while ((vmMatch = vmRe.exec(content)) !== null) {
+          const vn = vmMatch[1];
+          if (vn && !vn.startsWith('\0') && !vn.startsWith('.') && !vn.startsWith('/')) {
+            localWorkspacePackages.add(vn.toLowerCase());
+          }
+        }
+        // `import 'missing-modules'` style: bare-word import of a name that
+        // matches the importing file's own directory name is a self-referent
+        // fixture import (vite hmr/missing-import/a.js), not a registry name.
+        for (const ref of refs) {
+          if (ref.name && !ref.name.includes('/') && !ref.name.startsWith('@')) {
+            if (path.basename(path.dirname(path.resolve(targetDir, rel))).toLowerCase() === ref.name.toLowerCase()) {
+              localWorkspacePackages.add(ref.name.toLowerCase());
+            }
+          }
+        }
       }
       continue;
     }
@@ -422,7 +631,32 @@ export async function scanDirectory(targetDir = process.cwd(), options = {}) {
       const content = await safeReadFile(file);
       if (content !== null) {
         const rel = path.relative(targetDir, file);
-        packageReferences.push(...extractPythonImports(content, rel));
+        packageReferences.push(...filterIgnoredLines(extractPythonImports(content, rel), content));
+        // Runtime-created modules (flask): `"config_module_app.py"` in a test
+        // body means the module is built by the test itself. Also: a file
+        // that writes `("__init__.py")` via path-building creates whole
+        // packages at test runtime — its identifier-like string literals
+        // name those local packages.
+        let cMatch;
+        const cre = new RegExp(pyModuleCreateRe.source, 'g');
+        while ((cMatch = cre.exec(content)) !== null) {
+          addLocalPyModule(cMatch[1], file, true);
+        }
+        if (content.includes('__init__.py') && /\.write_text\(/.test(content)) {
+          const idRe = /["']([a-zA-Z_][a-zA-Z0-9_]*)["']/g;
+          while ((cMatch = idRe.exec(content)) !== null) {
+            addLocalPyModule(cMatch[1], file, true);
+          }
+        }
+        // Also: any quoted ident used as a path segment joined with `/` and
+        // written through: `app = tmp / "config_package_app"` then
+        // `(app / "__init__.py").write_text(...)` in the same file.
+        if (content.includes('__init__.py') && /\.write_text\(/.test(content)) {
+          const idRe2 = /["']([a-zA-Z_][a-zA-Z0-9_]*)["']/g;
+          while ((cMatch = idRe2.exec(content)) !== null) {
+            addLocalPyModule(cMatch[1], file, true);
+          }
+        }
       }
       continue;
     }
@@ -431,7 +665,10 @@ export async function scanDirectory(targetDir = process.cwd(), options = {}) {
       const content = await safeReadFile(file);
       if (content !== null) {
         const rel = path.relative(targetDir, file);
-        packageReferences.push(...extractRustUses(content, rel));
+        packageReferences.push(...filterIgnoredLines(extractRustUses(content, rel), content));
+        for (const modName of collectRustModDeclarations(content)) {
+          rustModDeclarations.set(modName, file);
+        }
       }
       continue;
     }
@@ -462,6 +699,24 @@ export async function scanDirectory(targetDir = process.cwd(), options = {}) {
       if (content !== null) {
         const rel = path.relative(targetDir, file);
         packageReferences.push(...extractPomXml(content, rel));
+        // Reactor siblings (F-04): <modules><module>child</module></modules>
+        // declares locally-built artifacts. Record the coordinate the parent
+        // uses to reference them; the child pom's own <artifactId> may differ
+        // from the directory name, so both name forms land in the local set.
+        const moduleMatches = content.matchAll(/<module>([^<]+)<\/module>/g);
+        for (const m of moduleMatches) {
+          const dirName = m[1].trim();
+          if (!dirName || dirName.startsWith('$')) continue;
+          const childPom = path.join(path.dirname(file), dirName, 'pom.xml');
+          try {
+            const childContent = await safeReadFile(childPom);
+            if (childContent) {
+              const aid = childContent.match(/<artifactId>([^<]+)<\/artifactId>/);
+              if (aid && aid[1].trim()) localMavenArtifacts.add(aid[1].trim().toLowerCase());
+            }
+          } catch {}
+          localMavenArtifacts.add(dirName.toLowerCase());
+        }
       }
       continue;
     }
@@ -494,9 +749,23 @@ export async function scanDirectory(targetDir = process.cwd(), options = {}) {
     }
   }
 
-  // Filter builtins/local modules and group by package key (ecosystem:name)
-  const uniqueTargets = new Map();
+  // Filter builtins/local modules and group occurrences by package key
+  // (ecosystem:name). Every occurrence becomes its own finding; the registry is
+  // still probed once per package.
+  const refsByKey = new Map();
   for (const ref of packageReferences) {
+    // #[path = "..."] mod refs (F-14) arrive pre-flagged as UNKNOWN, but their
+    // target file may well exist in the scanned tree — resolve before the
+    // unknown-warning bucket: an existing target means a purely local module.
+    if (ref.ecosystem === 'cargo' && ref.pathTarget) {
+      const absTarget = path.resolve(targetDir, path.dirname(ref.file || '.'), ref.pathTarget);
+      const targetExists =
+        existsSync(absTarget) ||
+        existsSync(absTarget + '.rs') ||
+        existsSync(path.join(absTarget, 'mod.rs')) ||
+        existsSync(path.join(absTarget, `${ref.modName || 'mod'}.rs`));
+      if (targetExists) continue;
+    }
     if (ref.status === 'UNKNOWN') {
       scanWarnings.push(ref);
       continue;
@@ -511,13 +780,52 @@ export async function scanDirectory(targetDir = process.cwd(), options = {}) {
         existsSync(path.resolve(targetDir, path.dirname(ref.file), `${ref.name}.py`)) ||
         existsSync(path.resolve(targetDir, path.dirname(ref.file), `${ref.name}.pyi`))
       ) : false;
-      if (localPyModules.has(lower) || dirNames.has(lower) || isLocalInFileDir) continue;
+      // #33: a module FILE defined in some other subtree no longer whitelists
+      // this import. File-scoped modules resolve only when the importer sits
+      // in the defining directory tree (either direction); package dirs,
+      // manifest names and runtime-created test modules stay repo-wide.
+      const pyDefs = localPyScoped.get(lower);
+      let isScopedLocal = false;
+      if (pyDefs) {
+        const importerDir = path.resolve(targetDir, path.dirname(ref.file || '.'));
+        for (const defDir of pyDefs) {
+          if (defDir === path.resolve(targetDir) || defDir === importerDir ||
+              importerDir.startsWith(defDir + path.sep) || defDir.startsWith(importerDir + path.sep)) {
+            isScopedLocal = true;
+            break;
+          }
+        }
+      }
+      if (localPyGlobal.has(lower) || isScopedLocal || dirNames.has(lower) || isLocalInFileDir) continue;
+    }
+
+    // Maven reactor siblings (F-04): com.example:child built by a <module>
+    // in the same tree is a local artifact, not a registry coordinate.
+    if (ref.ecosystem === 'maven') {
+      const coordArtifact = ref.name.split(':').pop()?.toLowerCase();
+      if (coordArtifact && localMavenArtifacts.has(coordArtifact)) continue;
     }
 
     // JS/TS + Rust local workspace & local folder checks
     if (ref.ecosystem === 'npm' || ref.ecosystem === 'cargo') {
       const lowerName = ref.name.toLowerCase();
       if (localWorkspacePackages.has(lowerName)) continue;
+
+      // #[path = "..."] mod declaration (F-14): resolve the declared target
+      // against the real tree; an existing target makes the ref purely local.
+      if (ref.ecosystem === 'cargo' && ref.pathTarget) {
+        const absTarget = path.resolve(targetDir, path.dirname(ref.file || '.'), ref.pathTarget);
+        const targetExists =
+          existsSync(absTarget) ||
+          existsSync(absTarget + '.rs') ||
+          existsSync(path.join(absTarget, 'mod.rs')) ||
+          existsSync(path.join(absTarget, `${ref.modName || 'mod'}.rs`));
+        if (targetExists) continue;
+      }
+
+      // `mod x;` sibling-module resolution (F-05/F-16): a use of a locally
+      // declared module (x.rs next to the declaring file) is not a crate.
+      if (ref.ecosystem === 'cargo' && isLocalRustModule(ref, targetDir, rustModDeclarations.has(ref.name.toLowerCase()) ? rustModDeclarations : null)) continue;
 
       if (ref.ecosystem === 'cargo' && dirNames.has(lowerName)) continue;
 
@@ -553,12 +861,12 @@ export async function scanDirectory(targetDir = process.cwd(), options = {}) {
     }
 
     const key = `${ref.ecosystem}:${ref.name.toLowerCase()}`;
-    if (!uniqueTargets.has(key)) {
-      uniqueTargets.set(key, ref);
-    }
+    if (!refsByKey.has(key)) refsByKey.set(key, []);
+    refsByKey.get(key).push(ref);
   }
 
-  const targets = Array.from(uniqueTargets.values());
+  const targetKeys = [...refsByKey.keys()];
+  const targets = targetKeys.map(key => refsByKey.get(key)[0]);
   for (const error of traversalErrors) {
     scanWarnings.push({
       name: error.path,
@@ -574,8 +882,11 @@ export async function scanDirectory(targetDir = process.cwd(), options = {}) {
   // Offline / privacy mode: bundled corpus answers popular packages with zero
   // network, the persistent cache replays past verdicts, everything else is an
   // honest UNKNOWN — never a faked CRITICAL or CLEAN.
-  const findings = options.offline
+  const verdicts = options.offline
     ? await mapConcurrent(targets, 8, async (target) => {
+        // Dynamic specifiers (require(var), import(`x${y}`)) are code shapes,
+        // not package names — no registry probe, the finding passes through
+        if (target.dynamic) return { ...target };
         if (target.ecosystem === 'npm' && target.name.startsWith('@')) {
           const scope = target.name.split('/')[0].toLowerCase();
           if (privateScopes.has(scope)) {
@@ -589,7 +900,10 @@ export async function scanDirectory(targetDir = process.cwd(), options = {}) {
             };
           }
         }
-        if (isPopularPackage(target.name, target.ecosystem)) {
+        if (isPopularPackage(target.name, target.ecosystem) ||
+            // Offline checks must use the resolved distribution, not the import
+            // spelling: `yaml` resolves to PyYAML, `cv2` to opencv-python (#18).
+            (target.ecosystem === 'pypi' && isPopularPackage(resolvePyPiDistributionName(target.name), 'pypi'))) {
           return {
             ...target,
             status: 'VERIFIED',
@@ -599,7 +913,14 @@ export async function scanDirectory(targetDir = process.cwd(), options = {}) {
             message: 'Verified offline via the bundled popularity corpus (no network call).'
           };
         }
-        const cached = await cacheGet(`${target.ecosystem}:${target.name.toLowerCase()}`);
+        // Cache keys must match the ones each registry writes (npm.js uses
+        // `npm:v2:`, pypi resolves the distribution first) or offline replay
+        // silently misses fresh verdicts.
+        const cacheKey = target.ecosystem === 'npm' ? `npm:v2:${target.name.toLowerCase()}`
+          : target.ecosystem === 'cargo' ? `cargo:${target.name.toLowerCase()}`
+          : target.ecosystem === 'maven' ? `maven:${target.name}`
+          : `pypi:${resolvePyPiDistributionName(target.name).toLowerCase()}`;
+        const cached = await cacheGet(cacheKey);
         if (cached) return { ...target, ...cached, cached: true };
         return {
           ...target,
@@ -610,6 +931,7 @@ export async function scanDirectory(targetDir = process.cwd(), options = {}) {
         };
       })
     : await mapConcurrent(targets, 8, async (target) => {
+        if (target.dynamic) return { ...target };
         if (target.ecosystem === 'npm' && target.name.startsWith('@')) {
           const scope = target.name.split('/')[0].toLowerCase();
           if (privateScopes.has(scope)) {
@@ -639,7 +961,45 @@ export async function scanDirectory(targetDir = process.cwd(), options = {}) {
         };
       });
 
+  // One verdict per package, one finding per occurrence: clone the verdict onto
+  // every ref so each import site keeps its own file/line/raw.
+  const findings = [];
+  const seenOccurrence = new Set();
+  for (let i = 0; i < targets.length; i++) {
+    const verdict = verdicts[i];
+    for (const ref of refsByKey.get(targetKeys[i])) {
+      const loc = {};
+      for (const field of ['file', 'line', 'raw', 'section', 'version', 'name']) {
+        if (ref[field] !== undefined) loc[field] = ref[field];
+      }
+      const occurrence = { ...verdict, ...loc };
+      const occKey = [
+        occurrence.ecosystem,
+        occurrence.name,
+        occurrence.file ?? '',
+        occurrence.line ?? '',
+        occurrence.raw ?? ''
+      ].join('|');
+      if (seenOccurrence.has(occKey)) continue;
+      seenOccurrence.add(occKey);
+      findings.push(occurrence);
+    }
+  }
+
   findings.push(...scanWarnings, ...sentinelFindings);
+
+  // Suppression (#25): rc ignore list drops matching dependency findings
+  let suppressedCount = 0;
+  if (ignoreList.size > 0) {
+    const before = findings.length;
+    for (let i = findings.length - 1; i >= 0; i--) {
+      const f = findings[i];
+      if (!f.type && ignoreList.has(String(f.name || '').toLowerCase())) {
+        findings.splice(i, 1);
+      }
+    }
+    suppressedCount = before - findings.length;
+  }
 
   if (!options.offline) {
     await cacheFlush();
@@ -661,11 +1021,12 @@ export async function scanDirectory(targetDir = process.cwd(), options = {}) {
     findings: sortedFindings,
     stats: {
       total: sortedFindings.length,
+      packages: verdicts.length,
       critical: sortedFindings.filter(f => f.risk === 'CRITICAL').length,
       suspicious: sortedFindings.filter(f => f.risk === 'HIGH').length,
       warn: sortedFindings.filter(f => f.risk === 'WARN').length,
       clean: sortedFindings.filter(f => f.risk === 'CLEAN').length,
-      unknown: sortedFindings.filter(f => f.exists === null || f.status === 'UNKNOWN' || f.status === 'NETWORK_ERROR').length,
+      unknown: sortedFindings.filter(f => !f.dynamic && (f.exists === null || f.status === 'UNKNOWN' || f.status === 'NETWORK_ERROR')).length,
       exists: sortedFindings.filter(f => f.exists === true).length,
       notExists: sortedFindings.filter(f => f.exists === false).length
     }

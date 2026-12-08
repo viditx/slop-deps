@@ -71,6 +71,7 @@ export const PYPI_POPULAR = [
   // dev tooling
   'pytest', 'pytest-cov', 'pytest-mock', 'black', 'tox', 'ruff', 'mypy', 'isort',
   'coverage', 'virtualenv', 'pipenv', 'poetry', 'autopep8', 'flake8', 'pre-commit',
+  'typing-extensions',
   // cli & ui
   'click', 'typer', 'rich', 'textual', 'tqdm', 'prompt-toolkit',
   // parsing & formats
@@ -137,6 +138,19 @@ const CORPUS_EXACT = {
   cargo: new Set(RUST_POPULAR),
   maven: new Set(MAVEN_POPULAR)
 };
+
+// PEP 503 and crates.io treat `-`, `_` and `.` as equal, and Rust source must
+// spell underscores while crates.io names use dashes (tokio_util -> tokio-util).
+// npm names keep their exact spelling.
+function sepCanonical(name) {
+  return name.toLowerCase().replace(/[-_.]+/g, '-');
+}
+
+const CORPUS_CANON = {};
+for (const eco of Object.keys(CORPUS_EXACT)) {
+  CORPUS_CANON[eco] = new Set();
+  for (const n of CORPUS_EXACT[eco]) CORPUS_CANON[eco].add(sepCanonical(n));
+}
 
 function normalizeName(name) {
   let s = name.toLowerCase().replace(/[-_.\s]/g, '');
@@ -226,7 +240,11 @@ export function isPopularPackage(name, ecosystem, externalCorpus = null) {
   if (!CORPUS_EXACT[ecosystem]) return false;
   // Scoped packages must match their exact scoped name; stripping scopes allows
   // malicious packages like @evil/lodash to masquerade as popular packages offline.
-  return CORPUS_EXACT[ecosystem].has(lower);
+  if (CORPUS_EXACT[ecosystem].has(lower)) return true;
+  if (ecosystem === 'pypi' || ecosystem === 'cargo') {
+    return CORPUS_CANON[ecosystem].has(sepCanonical(lower));
+  }
+  return false;
 }
 
 export function findTyposquatCandidate(name, ecosystem, ageDays = Infinity, externalCorpus = null) {
@@ -241,6 +259,13 @@ export function findTyposquatCandidate(name, ecosystem, ageDays = Infinity, exte
 
   const isExactPopular = isPopularPackage(name, ecosystem, externalCorpus);
   if (isExactPopular) return null;
+
+  // The same package spelled the other way (tokio_util / tokio-util) is not a
+  // squat: only the separator convention differs, the identity is identical.
+  if ((ecosystem === 'pypi' || ecosystem === 'cargo') && !externalCorpus) {
+    const canon = sepCanonical(name.startsWith('@') ? name.slice(name.indexOf('/') + 1) : name);
+    if (CORPUS_CANON[ecosystem].has(canon)) return null;
+  }
 
   // Compare the package part after any scope; a scoped name cannot typosquat an
   // unscoped popular package and vice versa.

@@ -101,16 +101,44 @@ function header(count, source) {
 }
 
 export async function updateCorpus() {
-  const [npmNames, pypiNames] = await Promise.all([
-    fetchNpmPopular().catch(err => {
-      console.warn(`  npm corpus fetch failed (${err.message}) — writing curated-only npm section`);
-      return [];
+  // Read the current generated corpus first: a partial network failure must
+  // keep the previous data instead of silently emptying the corpus (#16) —
+  // corpus entries are "verified offline", so a wiped corpus weakens every
+  // offline scan.
+  let prevNpm = [];
+  let prevPypi = [];
+  try {
+    // Read + parse the generated module as text: a dynamic import() of a
+    // variable would be flagged by the scanner's own self-scan.
+    const prev = await fs.readFile(OUT_FILE, 'utf-8');
+    const npmM = prev.match(/NPM_GENERATED = (\[[\s\S]*?\]);/);
+    const pypiM = prev.match(/PYPI_GENERATED = (\[[\s\S]*?\]);/);
+    prevNpm = npmM ? JSON.parse(npmM[1]) : [];
+    prevPypi = pypiM ? JSON.parse(pypiM[1]) : [];
+  } catch {}
+
+  const [npmResult, pypiResult] = await Promise.all([
+    fetchNpmPopular().then(names => ({ names, failed: false })).catch(err => {
+      console.warn(`  npm corpus fetch failed (${err.message}) — keeping the previous npm section`);
+      return { names: prevNpm, failed: true };
     }),
-    fetchPyPiPopular().catch(err => {
-      console.warn(`  PyPI corpus fetch failed (${err.message}) — writing curated-only pypi section`);
-      return [];
+    fetchPyPiPopular().then(names => ({ names, failed: false })).catch(err => {
+      console.warn(`  PyPI corpus fetch failed (${err.message}) — keeping the previous pypi section`);
+      return { names: prevPypi, failed: true };
     })
   ]);
+
+  // Refuse a shrinkage > 50% on a section that claims a successful fetch: that
+  // shape means a broken/poisoned source, not a smaller ecosystem.
+  const guard = (label, fresh, prev) => {
+    if (prev.length >= 100 && fresh.length < prev.length * 0.5) {
+      console.warn(`  ${label} corpus shrank ${prev.length} -> ${fresh.length} (>50%) — refusing the new data, keeping the previous section`);
+      return prev;
+    }
+    return fresh;
+  };
+  const npmNames = guard('npm', npmResult.names, prevNpm);
+  const pypiNames = guard('pypi', pypiResult.names, prevPypi);
 
   const body = `${header(`npm registry search (${npmNames.length} names) + pypi.org/top (${pypiNames.length} names)`)}
 
@@ -119,7 +147,11 @@ export const NPM_GENERATED = ${JSON.stringify(npmNames, null, 0)};
 export const PYPI_GENERATED = ${JSON.stringify(pypiNames, null, 0)};
 `;
 
-  await fs.writeFile(OUT_FILE, body, 'utf-8');
+  // Atomic write: temp file + rename, so an interrupted update can never leave
+  // a truncated corpus behind (the integrity manifest would then mismatch).
+  const tmpFile = `${OUT_FILE}.tmp.${process.pid}`;
+  await fs.writeFile(tmpFile, body, 'utf-8');
+  await fs.rename(tmpFile, OUT_FILE);
 
   // Compute SHA-256 manifest and update corpus/manifest.json and corpus/version
   const sha256 = createHash('sha256').update(body, 'utf-8').digest('hex');

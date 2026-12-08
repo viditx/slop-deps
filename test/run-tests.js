@@ -26,7 +26,15 @@ async function run() {
   const testResult = await scanDirectory(path.resolve('test'));
 
   assert.equal(testResult.stats.critical, 5, `Expected exactly 5 critical hallucinations, got ${testResult.stats.critical}`);
-  assert.ok(testResult.stats.clean + (testResult.stats.warn || 0) === 9, `Expected 9 total resolved test packages, got ${testResult.stats.clean + (testResult.stats.warn || 0)}`);
+  // Findings are per occurrence now, so the resolved-package count comes from a
+  // name set instead of the finding count.
+  const resolvedPackages = new Set(
+    testResult.findings
+      .filter(f => f.risk === 'CLEAN' || f.risk === 'WARN')
+      .map(f => `${f.ecosystem}:${f.name}`)
+  );
+  assert.equal(resolvedPackages.size, 9, `Expected 9 resolved test packages, got ${resolvedPackages.size}`);
+  assert.ok(testResult.stats.total > testResult.stats.packages, 'occurrences must exceed unique packages');
 
   const criticalNames = new Set(
     testResult.findings.filter(f => f.risk === 'CRITICAL').map(f => f.name)
@@ -321,9 +329,10 @@ async function run() {
   console.log('Test 18: CLI exit codes and argument parsing');
   const binPath = path.resolve('bin', 'slop-deps.js');
 
+  const { VERSION } = await import('../src/version.js');
   const vResult = spawnSync(process.execPath, [binPath, '--version'], { encoding: 'utf-8' });
   assert.equal(vResult.status, 0, '--version must exit 0');
-  assert.ok(vResult.stdout.includes('0.0.5'), '--version must output version');
+  assert.ok(vResult.stdout.includes(VERSION), '--version must output version');
 
   const invResult = spawnSync(process.execPath, [binPath, '--unknown-flag'], { encoding: 'utf-8' });
   assert.equal(invResult.status, 2, 'Unrecognized option must exit 2');
@@ -359,9 +368,11 @@ async function run() {
   assert.equal(resolvePyPiDistributionName('google.oauth2'), 'google-auth');
   assert.equal(resolvePyPiDistributionName('google.auth.transport'), 'google-auth');
   assert.equal(resolvePyPiDistributionName('googleapiclient'), 'google-api-python-client');
-  assert.ok(isBuiltin('sidecar_sdk', 'npm'), 'sidecar_sdk must be recognized as Antigravity host builtin in JS/npm');
   assert.ok(isBuiltin('bmesh', 'pypi'), 'bmesh must be recognized as Blender builtin');
-  assert.ok(isBuiltin('sidecar_sdk', 'pypi'), 'sidecar_sdk must be recognized as Antigravity host builtin');
+  // sidecar_sdk exists in neither runtime (#24): a hallucinated import of that
+  // name must stay verifiable, never silently allowed as a "host builtin".
+  assert.ok(!isBuiltin('sidecar_sdk', 'npm'), 'sidecar_sdk is not a real Node builtin');
+  assert.ok(!isBuiltin('sidecar_sdk', 'pypi'), 'sidecar_sdk is not a real Python stdlib module');
   console.log('  ✔ PASS: PEP 508 markers, dynamic pywin32, Google auth/APIs, and host builtins verified\n');
 
   // Test 20: Regex literal with braces isolates brace counting
@@ -424,9 +435,12 @@ async function run() {
   });
   const subpathImports = extractPackageJson(subpathPkgJson).map(p => p.name);
   assert.ok(subpathImports.includes('@my-scope/some-lib'), 'Scoped subpath key must be sanitized to package name');
-  assert.ok(subpathImports.includes('regular-lib'), 'Unscoped subpath key must be sanitized to package name');
+  // An unscoped key containing `/` is not an npm registry name (`org/repo` is
+  // git shorthand territory): probing its first segment produced false
+  // CRITICALs for org names (#26), so it is skipped entirely.
+  assert.ok(!subpathImports.includes('regular-lib'), 'Unscoped subpath key must not be probed as the first path segment');
   assert.ok(!subpathImports.includes('@my-scope/some-lib/subpath'), 'Raw subpath must not be used');
-  console.log('  ✔ PASS: package.json subpath dependency keys stripped of trailing paths\n');
+  console.log('  ✔ PASS: package.json subpath dependency keys handled (scoped sanitized, unscoped skipped)\n');
 
   // Test 25: pyproject.toml [build-system] and [tool.flit.metadata] requires
   console.log('Test 25: pyproject.toml build-system and flit requires');
@@ -1359,9 +1373,10 @@ fun main() {}
     // Offline mode with unknown un-cached package produces UNKNOWN finding (exists: null)
     fs.writeFileSync(path.join(tempProbeDir, 'app.js'), "import something from 'completely-unknown-uncached-pkg-999';\n");
 
-    // Without --strict in offline mode: unknown finding reported, but exits 0 (no criticals)
+    // Without --strict in offline mode: unknown finding = verification
+    // incomplete, exits 2 per the documented exit-code contract (F-15)
     const normalRun = spawnSync(process.execPath, [path.resolve('bin/slop-deps.js'), '--offline', tempProbeDir], { encoding: 'utf-8' });
-    assert.equal(normalRun.status, 0, 'Without --strict, unknown-only findings must exit 0');
+    assert.equal(normalRun.status, 2, 'Without --strict, offline unknown (verification incomplete) must exit 2');
 
     // With --strict in offline mode: unknown finding must trigger exit 2
     const strictRun = spawnSync(process.execPath, [path.resolve('bin/slop-deps.js'), '--offline', '--strict', tempProbeDir], { encoding: 'utf-8' });
@@ -1375,37 +1390,62 @@ fun main() {}
   console.log('Test 87: Lexer blindspot hardening (P0-2)');
   {
     const os = await import('node:os');
-    const cases = [
+    // Dynamic specifiers are ordinary code (vite-style code splitting), not
+    // unverifiable packages (#13/#23): they surface as DYNAMIC findings that
+    // never block --strict. Rust cases stay UNKNOWN (genuinely unverifiable
+    // static use statements) and do fail --strict.
+    const dynamicCases = [
       { name: 'require non-literal', ext: 'app.js', code: 'const m = "foo"; require(m);\n' },
       { name: 'dynamic import expression', ext: 'app.js', code: 'import(getDynamicModule());\n' },
       { name: 'dynamic string concat', ext: 'app.js', code: 'import("pkg-" + varName);\n' },
       { name: 'template literal interpolation', ext: 'app.js', code: 'import(`prefix-${val}`);\n' },
       { name: 'dynamic export * from', ext: 'app.js', code: 'export * from dynamicTarget;\n' },
       { name: 'Python non-literal __import__', ext: 'script.py', code: 'pkg = "foo"\n__import__(pkg)\n' },
-      { name: 'Python non-literal importlib', ext: 'script.py', code: 'import importlib\nimportlib.import_module(dyn_mod)\n' },
-      { name: 'Rust #[path = ...]', ext: 'lib.rs', code: '#[path = "custom.rs"]\nmod custom_mod;\n' },
-      { name: 'Rust macro-generated use', ext: 'lib.rs', code: 'use dynamic_macro!();\n' }
+      { name: 'Python non-literal importlib', ext: 'script.py', code: 'import importlib\nimportlib.import_module(dyn_mod)\n' }
+    ];
+    const unknownCases = [
+      { name: 'Rust #[path = ...]', ext: 'lib.rs', code: '#[path = "custom.rs"]\nmod custom_mod;\n', expectExit: 2 },
+      // dynamic_macro does not exist on crates.io: a real hallucination rides
+      // along with the macro UNKNOWN — with the #1 exit-order fix, code 1
+      // (confirmed hallucinated) now correctly wins over code 2.
+      { name: 'Rust macro-generated use', ext: 'lib.rs', code: 'use dynamic_macro!();\n', expectExit: 1 }
     ];
 
-    for (const c of cases) {
+    for (const c of dynamicCases) {
       const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'slop-lexer-'));
       fs.writeFileSync(path.join(tempDir, c.ext), c.code);
 
-      // Verify that scanDirectory surfaces an UNKNOWN finding
+      const result = await scanDirectory(tempDir, { allowConfig: false });
+      const dynFinding = result.findings.find(f => f.status === 'DYNAMIC');
+      assert.ok(dynFinding, `Case '${c.name}' must emit a DYNAMIC finding`);
+      assert.equal(dynFinding.risk, 'WARN');
+      assert.equal(dynFinding.exists, null);
+      assert.equal(dynFinding.dynamic, true, `Case '${c.name}' must carry the dynamic flag`);
+      assert.equal(result.stats.unknown, 0, `Case '${c.name}' must not count towards stats.unknown`);
+
+      const cliRun = spawnSync(process.execPath, [path.resolve('bin/slop-deps.js'), '--strict', tempDir], { encoding: 'utf-8' });
+      assert.equal(cliRun.status, 0, `Case '${c.name}' under --strict must NOT block the commit (exit 0)`);
+
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+
+    for (const c of unknownCases) {
+      const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'slop-lexer-'));
+      fs.writeFileSync(path.join(tempDir, c.ext), c.code);
+
       const result = await scanDirectory(tempDir, { allowConfig: false });
       const unknownFinding = result.findings.find(f => f.status === 'UNKNOWN');
       assert.ok(unknownFinding, `Case '${c.name}' must emit an UNKNOWN finding`);
       assert.equal(unknownFinding.risk, 'WARN');
       assert.equal(unknownFinding.exists, null);
 
-      // Verify CLI --strict exits 2 on each case
       const cliRun = spawnSync(process.execPath, [path.resolve('bin/slop-deps.js'), '--strict', tempDir], { encoding: 'utf-8' });
-      assert.equal(cliRun.status, 2, `Case '${c.name}' under --strict must exit with code 2`);
+      assert.equal(cliRun.status, c.expectExit, `Case '${c.name}' under --strict must exit with code ${c.expectExit}`);
 
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
   }
-  console.log('  ✔ PASS: all lexer blindspot cases emit UNKNOWN and exit 2 under --strict\n');
+  console.log('  ✔ PASS: dynamic specifiers are DYNAMIC (strict-safe); Rust unknowns stay strict-failing\n');
 
   // Test 88: --fix re-validation, manifest atomicity, and symlink escape guards (P0-3)
   console.log('Test 88: --fix re-validation and atomicity (P0-3)');
@@ -1865,10 +1905,12 @@ fun main() {}
     }
 
     // 3. Code 2: Strict failure — at least one unknown result, or tool error
-    // Case 2a: Strict mode with UNKNOWN finding
+    // Case 2a: Strict mode with UNKNOWN finding (dynamic specifiers are
+    // strict-safe now, and dynamic_macro would exit 1 as a real hallucination,
+    // so the pure-unknown #[path] case carries the code-2 contract)
     const unknownDir = path.join(tempDir, 'unknown');
     fs.mkdirSync(unknownDir);
-    fs.writeFileSync(path.join(unknownDir, 'app.js'), "const mod = require(dynamicVar);\n");
+    fs.writeFileSync(path.join(unknownDir, 'lib.rs'), '#[path = "custom.rs"]\nmod custom_mod;\n');
     const res2a = spawnSync(process.execPath, [path.resolve('bin/slop-deps.js'), '--strict', unknownDir], {
       encoding: 'utf-8'
     });
@@ -2028,9 +2070,9 @@ fun main() {}
     assert.ok(cliRun.stdout.includes('DO NOT run \'npm install\''), 'CLI must warn user not to install');
 
     const autoSystemMd = path.join(cliTestDir, 'SYSTEM.md');
-    assert.ok(fs.existsSync(autoSystemMd), 'CLI must automatically create SYSTEM.md on hallucination detection');
-    const autoContent = fs.readFileSync(autoSystemMd, 'utf-8');
-    assert.ok(autoContent.includes('fake-hallucinated-package-xyz-99'), 'SYSTEM.md must list the detected hallucination');
+    // #21: a scan of a directory other than the launch cwd must not modify it —
+    // the loud warning above still fires, but no instructions file is written.
+    assert.ok(!fs.existsSync(autoSystemMd), 'Non-cwd scans must not write SYSTEM.md into the scanned directory');
 
     fs.rmSync(tempGuardDir, { recursive: true, force: true });
     fs.rmSync(cliTestDir, { recursive: true, force: true });
@@ -2068,14 +2110,19 @@ fun main() {}
       '    pass  # TODO: implement rate limiting',
       '',
       'def billing(month):',
-      '    raise NotImplementedError("per-seat billing comes later")',
+      '    raise NotImplementedError',
+      '',
+      'def abstract_method(self):',
+      '    raise NotImplementedError("interface only — subclasses implement this")',
       '',
       '# ...remaining implementation omitted'
     ].join('\n');
     const pySlop = extractCodeSlop(pySample, 'sloppy.py');
     assert.ok(pySlop.some(f => f.name === 'pass-stub' && f.line === 4), 'pass + TODO must be detected as pass-stub at line 4');
-    assert.ok(pySlop.some(f => f.name === 'not-implemented' && f.line === 7), 'raise NotImplementedError must be detected at line 7');
-    assert.ok(pySlop.some(f => f.name === 'ellipsis-placeholder' && f.line === 9), 'python ellipsis comment must be detected at line 9');
+    assert.ok(pySlop.some(f => f.name === 'not-implemented' && f.line === 7), 'bare raise NotImplementedError must be detected at line 7');
+    // #41: a raise WITH a message documents an abstract method — legitimate
+    assert.ok(!pySlop.some(f => f.name === 'not-implemented' && f.line === 10), 'message-form NotImplementedError (abstract idiom) must not be flagged');
+    assert.ok(pySlop.some(f => f.name === 'ellipsis-placeholder' && f.line === 12), 'python ellipsis comment must be detected at line 12');
     assert.equal(pySlop.filter(f => f.name === 'todo-comment').length, 0, 'pass-stub must suppress duplicate todo-comment on the same line');
     assert.equal(pySlop.length, 3, `Expected exactly 3 slop findings in Python sample, got ${pySlop.length}`);
 
@@ -2286,7 +2333,355 @@ fun main() {}
   }
   console.log('  ✔ PASS: profiles resolve correctly and init wizard persists/merges .slopdepsrc.json safely\n');
 
-  console.log('🎉 All 103 test assertions passed successfully!');
+  // Test 104: JSX closing tags must not blind the rest of the line
+  console.log('Test 104: JSX closing tags and unterminated regex candidates');
+  {
+    const cases = [
+      { name: 'import after closing tag', code: 'const a = <p></p>;\nimport x from "jsx-after-close";\n', expect: 'jsx-after-close' },
+      { name: 'require after closing tag', code: 'const a = <p></p>;\nconst r = require("req-after-close");\n', expect: 'req-after-close' },
+      { name: 'dynamic import after closing tag', code: 'const a = <p></p>;\nconst m = await import("dyn-after-close");\n', expect: 'dyn-after-close' },
+      { name: 'fragment close', code: 'const a = <></>;\nimport f from "frag-after-close";\n', expect: 'frag-after-close' },
+      { name: 'self closing still scans', code: 'const a = <b/>;\nimport s from "self-close";\n', expect: 'self-close' },
+      { name: 'minified regex after < stays a regex', code: 'const ok = a</re/.test(b);\nimport z from "after-min-regex";\n', expect: 'after-min-regex' }
+    ];
+    for (const c of cases) {
+      const names = extractJsImports(c.code, 'Comp.tsx').map(p => p.name);
+      assert.ok(names.includes(c.expect), "Case '" + c.name + "' must extract '" + c.expect + "', got " + JSON.stringify(names));
+    }
+    const jsxDocs = extractJsImports("export function T(){return (<div><pre>import { h } from 'hallucinated-doc-pkg';</pre></div>);}", 'T.tsx').map(p => p.name);
+    assert.equal(jsxDocs.length, 0, 'Imports inside JSX elements must still be ignored');
+  }
+  console.log('  ✔ PASS: closing tags, fragments and unterminated regex candidates no longer hide later imports\n');
+
+  // Test 105: check verdict and exit-code contract
+  console.log('Test 105: check verdict / exit-code contract');
+  {
+    const binPath = path.resolve('bin/slop-deps.js');
+    const runCheck = (extra) => spawnSync(process.execPath, [binPath, 'check', ...extra], { encoding: 'utf-8' });
+
+    const crates = runCheck(['serde', '--crates']);
+    assert.equal(crates.status, 0, 'check --crates must not crash: ' + crates.stderr);
+    assert.ok(crates.stdout.includes('crates'), 'check --crates must query crates.io');
+
+    const ecoSpace = runCheck(['serde', '--ecosystem', 'crates']);
+    assert.equal(ecoSpace.status, 0, 'space-separated --ecosystem must be honoured');
+    assert.ok(ecoSpace.stdout.includes('crates'), 'space-separated --ecosystem must query crates.io');
+
+    const badEco = runCheck(['serde', '--ecosystem', 'bogus']);
+    assert.equal(badEco.status, 2, 'unknown ecosystem must exit 2');
+    assert.ok(badEco.stderr.includes('Unknown ecosystem'), 'unknown ecosystem must explain itself');
+
+    const invalid = runCheck(['bad name!']);
+    assert.equal(invalid.status, 2, 'invalid specifier must exit 2, never 1');
+    assert.ok(invalid.stdout.includes('INVALID'), 'invalid specifier must be labelled INVALID');
+    assert.ok(!invalid.stdout.includes('CRITICAL'), 'invalid specifier must never claim a hallucination');
+
+    const hallucinated = runCheck(['slop-deps-hallucinated-fixture-xyz-404']);
+    assert.equal(hallucinated.status, 1, 'hallucinated package must exit 1');
+  }
+  console.log('  ✔ PASS: check exits 0 clean / 1 hallucinated / 2 suspicious-unverifiable-invalid and --crates works\n');
+
+  // Test 106: npm verdicts must use real packument dates
+  console.log('Test 106: npm age honesty');
+  {
+    const expres = await checkNpmPackage('expres');
+    if (expres.exists === true) {
+      assert.equal(expres.ageKnown, true, 'a typosquat candidate must trigger the full packument fetch');
+      assert.ok(typeof expres.ageDays === 'number' && expres.ageDays !== 999, 'age must be real, got ' + expres.ageDays);
+      assert.ok(expres.ageDays > 365, 'expres (created 2012) must not read as a fresh package');
+      assert.ok(expres.description.length > 0, 'full packument must supply the description');
+    }
+    const express = await checkNpmPackage('express');
+    assert.notEqual(express.exists, false, 'express must never be reported missing');
+    assert.ok(express.versionsCount > 100, 'abbreviated packument must still report versions');
+    assert.ok(express.ageDays === null || express.ageDays > 3650, 'unknown age must be null, never the 999 placeholder');
+  }
+  console.log('  ✔ PASS: npm verdicts use real creation dates instead of the 999-day placeholder\n');
+
+  // Test 107: --fix payload must never carry secrets or code slop
+  console.log('Test 107: --fix payload excludes secrets and code slop');
+  {
+    const { selectFixableFindings } = await import('../src/fixer.js');
+    const findings = [
+      { type: 'secret', risk: 'CRITICAL', file: 'a.js', line: 1, raw: 'sk-a…', name: 'openai-api-key' },
+      { type: 'code-slop', risk: 'WARN', file: 'a.js', line: 2, raw: '// TODO', name: 'todo-comment' },
+      { risk: 'CRITICAL', file: 'b.js', line: 3, raw: 'import x from "fake-pkg"', name: 'fake-pkg' },
+      { risk: 'HIGH', file: 'b.js', line: 4, raw: 'import y from "squat-pkg"', name: 'squat-pkg' },
+      { risk: 'CLEAN', file: 'b.js', line: 5, raw: 'import z from "react"', name: 'react' },
+      { risk: 'CRITICAL', file: '', raw: '', name: 'no-location' }
+    ];
+    const picked = selectFixableFindings(findings).map(f => f.name);
+    assert.deepEqual(picked, ['fake-pkg', 'squat-pkg'], 'only dependency findings with a location may reach the provider');
+  }
+  console.log('  ✔ PASS: secret and code-slop findings never enter the --fix payload\n');
+
+  // Test 108: machine-readable scans must not mutate the working tree
+  console.log('Test 108: --json / --sarif are read-only');
+  {
+    const os = await import('node:os');
+    const binPath = path.resolve('bin/slop-deps.js');
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'slop-readonly-'));
+    fs.writeFileSync(path.join(tempDir, 'app.js'), 'import fake from "slop-deps-readonly-fixture-xyz-404";\n');
+    try {
+      const jsonRun = spawnSync(process.execPath, [binPath, '--json', tempDir], { encoding: 'utf-8' });
+      assert.equal(jsonRun.status, 1, 'JSON scan with a hallucination must exit 1');
+      assert.ok(!fs.existsSync(path.join(tempDir, 'SYSTEM.md')), '--json must not write SYSTEM.md');
+
+      const sarifRun = spawnSync(process.execPath, [binPath, '--sarif', tempDir], { encoding: 'utf-8' });
+      assert.equal(sarifRun.status, 1, 'SARIF scan with a hallucination must exit 1');
+      assert.ok(!fs.existsSync(path.join(tempDir, 'SYSTEM.md')), '--sarif must not write SYSTEM.md');
+      const sarif = JSON.parse(sarifRun.stdout);
+      assert.equal(sarif.version, '2.1.0', '--sarif must emit valid SARIF');
+      assert.ok(sarif.runs[0].results.length > 0, 'SARIF must carry the finding');
+
+      const consoleRun = spawnSync(process.execPath, [binPath, tempDir], { encoding: 'utf-8' });
+      assert.equal(consoleRun.status, 1, 'console scan must exit 1');
+      // #21: only scans launched FROM the target directory write SYSTEM.md
+      assert.ok(!fs.existsSync(path.join(tempDir, 'SYSTEM.md')), 'non-cwd console scan must not write SYSTEM.md');
+    } finally {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  }
+  console.log('  ✔ PASS: --json and --sarif leave the scanned repository untouched\n');
+
+  // Test 109: fixer replacement hygiene and backup guard
+  console.log('Test 109: fixer replacement hygiene and backup guard');
+  {
+    const { applyFixes } = await import('../src/fixer.js');
+    const os = await import('node:os');
+
+    const dollarDir = fs.mkdtempSync(path.join(os.tmpdir(), 'slop-fix-dollar-'));
+    const dollarFile = path.join(dollarDir, 'app.js');
+    fs.writeFileSync(dollarFile, 'import a from "fake-pkg";\n');
+    const dollarRes = await applyFixes(dollarDir, [{
+      file: 'app.js',
+      line: 1,
+      old: 'import a from "fake-pkg";',
+      new: 'import a from "react$&";'
+    }], { verifyReplacement: false });
+    assert.equal(dollarRes[0].applied, true, 'specifier-only change must apply');
+    assert.equal(fs.readFileSync(dollarFile, 'utf-8'), 'import a from "react$&";\n', '$& must stay literal, not expand as a replacement pattern');
+
+    const emptyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'slop-fix-empty-'));
+    const emptyFile = path.join(emptyDir, 'app.js');
+    const emptyOriginal = 'import a from "fake-pkg";\n';
+    fs.writeFileSync(emptyFile, emptyOriginal);
+    const emptyRes = await applyFixes(emptyDir, [{ file: 'app.js', old: '', new: 'pwned' }], { verifyReplacement: false });
+    assert.equal(emptyRes[0].applied, false, 'empty original line must be rejected');
+    assert.equal(fs.readFileSync(emptyFile, 'utf-8'), emptyOriginal, 'file must stay untouched');
+
+    const bakDir = fs.mkdtempSync(path.join(os.tmpdir(), 'slop-fix-bak-'));
+    const bakFile = path.join(bakDir, 'app.js');
+    const bakOriginal = 'import a from "fake-pkg";\n';
+    fs.writeFileSync(bakFile, bakOriginal);
+    fs.mkdirSync(path.join(bakDir, 'app.js.slop-deps.bak'));
+    const bakRes = await applyFixes(bakDir, [{
+      file: 'app.js',
+      line: 1,
+      old: 'import a from "fake-pkg";',
+      new: 'import a from "react";'
+    }], { verifyReplacement: false });
+    assert.equal(bakRes[0].applied, false, 'a non-regular backup destination must abort the fix');
+    assert.equal(fs.readFileSync(bakFile, 'utf-8'), bakOriginal, 'source must not be rewritten without a backup');
+
+    fs.rmSync(dollarDir, { recursive: true, force: true });
+    fs.rmSync(emptyDir, { recursive: true, force: true });
+    fs.rmSync(bakDir, { recursive: true, force: true });
+  }
+  console.log('  ✔ PASS: fixer treats model output as data and refuses to rewrite without a backup\n');
+
+  // Test 110: single-file components must actually be scanned
+  console.log('Test 110: .vue / .svelte / .astro traversal');
+  {
+    const os = await import('node:os');
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'slop-sfc-'));
+    fs.writeFileSync(path.join(tempDir, 'App.vue'), '<script setup>\nimport fake from "slop-deps-vue-fixture-xyz-404";\n</script>\n');
+    fs.writeFileSync(path.join(tempDir, 'Page.svelte'), '<script>\nimport fake from "slop-deps-svelte-fixture-xyz-404";\n</script>\n');
+    fs.writeFileSync(path.join(tempDir, 'Layout.astro'), '---\nimport fake from "slop-deps-astro-fixture-xyz-404";\n---\n<div></div>\n');
+    try {
+      const result = await scanDirectory(tempDir, { allowConfig: false });
+      const critical = new Set(result.findings.filter(f => f.risk === 'CRITICAL').map(f => f.name));
+      assert.ok(critical.has('slop-deps-vue-fixture-xyz-404'), '.vue imports must be scanned');
+      assert.ok(critical.has('slop-deps-svelte-fixture-xyz-404'), '.svelte imports must be scanned');
+      assert.ok(critical.has('slop-deps-astro-fixture-xyz-404'), '.astro imports must be scanned');
+    } finally {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  }
+  console.log('  ✔ PASS: .vue, .svelte and .astro imports reach the scanner\n');
+
+  // Test 111: agent guard must not stack duplicate blocks
+  console.log('Test 111: agent guard orphan-marker recovery');
+  {
+    const os = await import('node:os');
+    const { updateAgentSystemInstructions, GUARD_START, GUARD_END } = await import('../src/agent-guard.js');
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'slop-guard-'));
+    const guardFile = path.join(tempDir, 'SYSTEM.md');
+    const countOf = (text, needle) => text.split(needle).length - 1;
+
+    fs.writeFileSync(guardFile, '# Rules\n\n' + GUARD_START + '\nhalf-edited block\n');
+    let res = updateAgentSystemInstructions(tempDir, []);
+    assert.equal(res.success, true, 'orphan start marker must still update');
+    let content = fs.readFileSync(guardFile, 'utf-8');
+    assert.equal(countOf(content, GUARD_START), 1, 'exactly one guard block after an orphan start marker');
+    assert.equal(countOf(content, GUARD_END), 1, 'guard block must be closed');
+
+    fs.writeFileSync(guardFile, '# Rules\n\n' + GUARD_END + '\n');
+    res = updateAgentSystemInstructions(tempDir, []);
+    assert.equal(res.success, true, 'orphan end marker must still update');
+    content = fs.readFileSync(guardFile, 'utf-8');
+    assert.equal(countOf(content, GUARD_START), 1, 'exactly one guard block after an orphan end marker');
+    assert.equal(countOf(content, GUARD_END), 1, 'guard block must be closed');
+
+    fs.writeFileSync(guardFile, '# My rules\n\nkeep me\n');
+    updateAgentSystemInstructions(tempDir, []);
+    const first = fs.readFileSync(guardFile, 'utf-8');
+    updateAgentSystemInstructions(tempDir, []);
+    const second = fs.readFileSync(guardFile, 'utf-8');
+    assert.equal(first, second, 'repeated guard updates must be idempotent');
+    assert.ok(first.includes('keep me'), 'user content must survive');
+    assert.equal(countOf(first, GUARD_START), 1, 'one guard block only');
+
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+  console.log('  ✔ PASS: guard block stays single and idempotent with hand-edited markers\n');
+
+  // Test 112: every occurrence is reported, the registry is probed once per package
+  console.log('Test 112: per-occurrence findings with a single registry probe');
+  {
+    const os = await import('node:os');
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'slop-occ-'));
+    fs.writeFileSync(path.join(tempDir, 'a.js'), 'import one from "slop-deps-occurrence-fixture-xyz-404";\nconst two = require("slop-deps-occurrence-fixture-xyz-404");\n');
+    fs.writeFileSync(path.join(tempDir, 'b.js'), 'import three from "slop-deps-occurrence-fixture-xyz-404";\n');
+    try {
+      const result = await scanDirectory(tempDir, { allowConfig: false });
+      const hits = result.findings.filter(f => f.name === 'slop-deps-occurrence-fixture-xyz-404');
+      assert.equal(hits.length, 3, 'all three import sites must be reported');
+      assert.equal(result.stats.packages, 1, 'the registry must be probed once per package');
+      const locs = new Set(hits.map(f => f.file + ':' + f.line));
+      assert.equal(locs.size, 3, 'each occurrence keeps its own file and line');
+      assert.ok(hits.every(f => f.risk === 'CRITICAL'), 'every occurrence carries the verdict');
+    } finally {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  }
+  console.log('  ✔ PASS: every occurrence is its own finding, one probe per package\n');
+
+  // Test 113: merged-review regression batch (bug-report-final #1,#4,#5,#9,#10,#23,#25,#26,#18,#24)
+  console.log('Test 113: merged-review regression batch');
+  {
+    const os = await import('node:os');
+    const { extractCargoToml } = await import('../src/extractors/manifests.js');
+    const { isPopularPackage, findTyposquatCandidate } = await import('../src/typosquat.js');
+    const { isBuiltin } = await import('../src/builtins.js');
+
+    // #4/#5: cargo sub-tables are one dependency; package= renames redirect the probe
+    const cargoToml = `
+[dependencies]
+serde = "1"
+
+[dependencies.git-dep]
+git = "https://github.com/x/y"
+
+[dependencies.path-dep]
+path = "../y"
+version = "1"
+features = ["a"]
+default-features = false
+
+[dependencies.local-alias]
+package = "serde"
+version = "1"
+
+[target.'cfg(unix)'.dependencies]
+nix = "0.27"
+`;
+    const cargoNames = extractCargoToml(cargoToml).map(p => p.name);
+    assert.ok(!cargoNames.includes('git-dep'), 'git-source sub-table must not be probed');
+    assert.ok(!cargoNames.includes('path-dep'), 'path-source sub-table must not be probed');
+    assert.ok(!cargoNames.some(n => ['version', 'features', 'default-features', 'package', 'optional'].includes(n)), 'TOML metadata keys must never be probed as crates');
+    assert.ok(!cargoNames.includes('local-alias'), 'rename key must not be probed — the package value is');
+    assert.ok(cargoNames.filter(n => n === 'serde').length === 2, 'package= renames redirect the probe to the real crate');
+    assert.ok(cargoNames.includes('nix'), 'target-specific plain deps must be extracted');
+
+    // #9: import() after a JSX closing tag on the same line must be caught
+    const jsxAfterClose = extractJsImports("const a = <p>hi</p>;  const L = () => import('fake-jsx-close-pkg');", 'x.jsx').map(p => p.name);
+    assert.ok(jsxAfterClose.includes('fake-jsx-close-pkg'), 'dynamic import after </tag> must be extracted');
+    const jsxApos = extractJsImports("const a = <p>Don't</p>;\nconst L = () => import('fake-jsx-apos-pkg');", 'x.jsx').map(p => p.name);
+    assert.ok(jsxApos.includes('fake-jsx-apos-pkg'), "apostrophe in JSX text must not swallow later imports");
+
+    // #10: src/build and hidden dirs are scanned
+    const deepDir = fs.mkdtempSync(path.join(os.tmpdir(), 'slop-deep-'));
+    fs.mkdirSync(path.join(deepDir, 'src', 'build'), { recursive: true });
+    fs.writeFileSync(path.join(deepDir, 'src', 'build', 'm.js'), "import x from 'fake-src-build-pkg-xyz';\n");
+    try {
+      const deepScan = await scanDirectory(deepDir, { offline: true, allowConfig: false });
+      assert.ok(deepScan.findings.some(f => f.name === 'fake-src-build-pkg-xyz'), 'imports under src/build must be scanned');
+    } finally {
+      fs.rmSync(deepDir, { recursive: true, force: true });
+    }
+
+    // #26: unscoped slash keys are not npm registry names
+    const ghNames = extractPackageJson(JSON.stringify({ dependencies: { 'org/repo': '*' } })).map(p => p.name);
+    assert.ok(!ghNames.includes('org') && !ghNames.includes('org/repo'), 'github shorthand keys must not be probed');
+
+    // #18: separator canonicalization for pypi/cargo
+    assert.ok(isPopularPackage('typing_extensions', 'pypi'), 'PEP 503 separators must canonicalize');
+    assert.ok(isPopularPackage('tokio_util', 'cargo'), 'cargo source spelling must canonicalize to tokio-util');
+    assert.equal(findTyposquatCandidate('tokio_util', 'cargo', 10), null, 'same package spelled with underscores is not a typosquat');
+
+    // #24: sidecar_sdk is a ghost builtin
+    assert.ok(!isBuiltin('sidecar_sdk', 'npm') && !isBuiltin('sidecar_sdk', 'pypi'), 'sidecar_sdk must stay verifiable');
+
+    // #23: dynamic specifiers are DYNAMIC, not UNKNOWN packages
+    const dynRefs = extractJsImports('const m = import(someVar);', 'x.ts');
+    assert.ok(dynRefs.every(r => r.dynamic === true && r.status === 'DYNAMIC'), 'non-literal import() must be DYNAMIC');
+
+    // #25: suppression via rc ignore and inline marker
+    const ignDir = fs.mkdtempSync(path.join(os.tmpdir(), 'slop-ignore-'));
+    fs.writeFileSync(path.join(ignDir, '.slopdepsrc.json'), JSON.stringify({ ignore: ['fake-rc-ignored-pkg'] }));
+    fs.writeFileSync(path.join(ignDir, 'a.js'), "import a from 'fake-rc-ignored-pkg';\nimport b from 'fake-inline-ignored-pkg'; // slop-deps-ignore\nimport c from 'fake-real-finding-pkg';\n");
+    try {
+      // The rc ignore list follows allowConfig like every other rc option: a
+      // hostile repo must not be able to suppress its own findings.
+      const ignScan = await scanDirectory(ignDir);
+      const ignNames = ignScan.findings.map(f => f.name);
+      assert.ok(!ignNames.includes('fake-rc-ignored-pkg'), 'rc ignore list must suppress the finding');
+      assert.ok(!ignNames.includes('fake-inline-ignored-pkg'), 'inline slop-deps-ignore marker must suppress the finding');
+      assert.ok(ignNames.includes('fake-real-finding-pkg'), 'unsuppressed findings must still fire');
+    } finally {
+      fs.rmSync(ignDir, { recursive: true, force: true });
+    }
+
+    // #1: strict exit order — a confirmed hallucination wins over unknown/warn
+    const orderDir = fs.mkdtempSync(path.join(os.tmpdir(), 'slop-order-'));
+    fs.writeFileSync(path.join(orderDir, 'a.js'), "import x from 'slop-order-hallucinated-zzz';\nimport y from 'slop-order-unknown-zzz';\n");
+    const { cacheSet, cacheFlush } = await import('../src/registries/cache.js');
+    await cacheSet('npm:v2:slop-order-hallucinated-zzz', { name: 'slop-order-hallucinated-zzz', ecosystem: 'npm', status: 'HALLUCINATED', risk: 'CRITICAL', exists: false, message: 'test fixture verdict' });
+    await cacheFlush();
+    try {
+      const strictRun = spawnSync(process.execPath, [path.resolve('bin/slop-deps.js'), '--strict', '--offline', orderDir], { encoding: 'utf-8' });
+      assert.equal(strictRun.status, 1, 'offline strict: hallucinated (exit 1) must win over unknown (exit 2)');
+    } finally {
+      fs.rmSync(orderDir, { recursive: true, force: true });
+    }
+  }
+  console.log('  ✔ PASS: merged-review regression batch (cargo tables, JSX close tags, deep dirs, suppression, exit order)\n');
+
+  // Test 114: URL-scheme and relative-path template literal dynamic imports
+  console.log('Test 114: URL-scheme and relative-path template dynamic imports');
+  {
+    const urlRefs = extractJsImports('const m = await import(`file:///${genPath}`);\nconst v = await import(`./pages/${name}.vue`);', 'script.mjs');
+    assert.equal(urlRefs.length, 0, 'file:/// and ./ template dynamic imports must not be flagged');
+
+    const pkgDyn = extractJsImports('const p = await import(`prefix-${val}`);', 'script.mjs');
+    assert.equal(pkgDyn.length, 1);
+    assert.equal(pkgDyn[0].status, 'DYNAMIC', 'non-local template dynamic import must stay DYNAMIC');
+    assert.ok(!pkgDyn[0].name.endsWith('``'), 'template literal dynamic import must not emit trailing double backtick');
+  }
+  console.log('  ✔ PASS: URL-scheme and relative-path template dynamic imports skipped; no double-backtick\n');
+
+  console.log('🎉 All 114 test assertions passed successfully!');
 }
 
 run().catch((err) => {

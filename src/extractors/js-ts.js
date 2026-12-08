@@ -56,8 +56,25 @@ function cleanPackageName(specifier) {
   return trimmed.split('/')[0];
 }
 
+function isLocalOrUrlDynamic(spec) {
+  const s = spec.replace(/^[`'"]+|[`'"]+$/g, '').trim();
+  return /^(?:\.\.?\/|\/|(?!npm:)[a-zA-Z][\w+.-]*:)/.test(s);
+}
+
 const PH_START = '\uE000';
 const PH_END = '\uE001';
+
+// A JSX closing tag (`</div>`, `</>`, `</Foo.Bar >`) is not a regex literal even
+// though `<` is an operator, so `isRegexStart` alone would claim it and the
+// regex branch would blank the rest of the line. The name must be followed by
+// `>`, whitespace or EOF, which keeps minified `a</re/.test(x)` a regex.
+function isJsxClosingTag(code, i) {
+  if (code[i] !== '/' || code[i - 1] !== '<') return false;
+  let j = i + 1;
+  while (j < code.length && /[a-zA-Z0-9_$.:-]/.test(code[j])) j++;
+  const next = code[j];
+  return next === undefined || next === '>' || /\s/.test(next);
+}
 
 function isRegexStart(code, i) {
   let j = i - 1;
@@ -103,6 +120,24 @@ function maskStrings(code) {
   let str = null;
   const templateStack = [];
 
+  // JSX-aware lexing: inside element TEXT, quotes and comment markers are
+  // literal content ("Don't", "https://x"), so the JS lexer must not start a
+  // string or comment from them (a swallowed quote erases every import after
+  // it on the line). Tag attribute values still mask normally.
+  const jsx = { tags: [], mode: 'code', exprDepth: 0, exprReturn: 'code' };
+
+  const jsxTryCloseTag = (pos) => {
+    // at code[pos] === '<' with '</' following
+    let j = pos + 2;
+    if (code[j] === '>') return { name: '', end: j + 1 }; // fragment </> 
+    while (j < code.length && /[a-zA-Z0-9_.:-]/.test(code[j])) j++;
+    const name = code.slice(pos + 2, j);
+    if (!name || !/^[a-zA-Z]/.test(name)) return null;
+    while (j < code.length && /\s/.test(code[j])) j++;
+    if (code[j] !== '>') return null;
+    return { name: name.toLowerCase(), end: j + 1 };
+  };
+
   while (i < code.length) {
     const ch = code[i];
 
@@ -141,11 +176,130 @@ function maskStrings(code) {
           out += '}';
           str = '`';
           strings.push('');
-          out += '`' + PH_START + (strings.length - 1) + PH_END;
+          out += PH_START + (strings.length - 1) + PH_END;
           i++;
           continue;
         }
       }
+    }
+
+    // ---- JSX state machine (runs only when not inside a JS string) ----
+    if (jsx.mode === 'text') {
+      if (ch === '<') {
+        if (code.startsWith('</', i)) {
+          const c = jsxTryCloseTag(i);
+          if (c) {
+            const top = jsx.tags[jsx.tags.length - 1];
+            if (!c.name || top === c.name) {
+              jsx.tags.pop();
+              if (jsx.tags.length === 0) jsx.mode = 'code';
+            }
+            i = c.end;
+            continue;
+          }
+          i++;
+          continue;
+        }
+        let j = i + 1;
+        let nameEnd = j;
+        while (nameEnd < code.length && /[a-zA-Z0-9_.:-]/.test(code[nameEnd])) nameEnd++;
+        const name = code.slice(j, nameEnd);
+        if (name && /^[a-zA-Z]/.test(name)) {
+          jsx.tags.push(name.toLowerCase());
+          jsx.mode = 'tag';
+          i = nameEnd;
+          continue;
+        }
+        out += ch;
+        i++;
+        continue;
+      }
+      if (ch === '{') {
+        jsx.exprDepth = 1;
+        jsx.exprReturn = 'text';
+        jsx.mode = 'expr';
+        i++;
+        continue;
+      }
+      out += ch;
+      i++;
+      continue;
+    }
+
+    if (jsx.mode === 'tag') {
+      if (ch === '>') {
+        if (code[i - 1] === '/') {
+          jsx.tags.pop();
+          if (jsx.tags.length === 0) jsx.mode = 'code';
+        } else {
+          jsx.mode = 'text';
+        }
+        i++;
+        continue;
+      }
+      if (ch === '{') {
+        jsx.exprDepth = 1;
+        jsx.exprReturn = 'tag';
+        jsx.mode = 'expr';
+        i++;
+        continue;
+      }
+      // attribute text / quoted values fall through to normal JS lexing
+    }
+
+    if (jsx.mode === 'expr') {
+      if (ch === '{') {
+        jsx.exprDepth++;
+      } else if (ch === '}') {
+        jsx.exprDepth--;
+        if (jsx.exprDepth === 0) {
+          jsx.mode = jsx.exprReturn;
+          i++;
+          continue;
+        }
+      }
+      // otherwise fall through to normal JS lexing
+    }
+
+    if (jsx.mode === 'code' && ch === '<') {
+      const prev = i > 0 ? code[i - 1] : ' ';
+      if (!/[a-zA-Z0-9_$]/.test(prev)) {
+        let nameEnd = i + 1;
+        while (nameEnd < code.length && /[a-zA-Z0-9_.:-]/.test(code[nameEnd])) nameEnd++;
+        const name = code.slice(i + 1, nameEnd);
+        if (name && /^[a-zA-Z]/.test(name)) {
+          // scan-then-commit: find the tag header's '>', reject generics like <T>(v: T) =>
+          let k = nameEnd;
+          let exprD = 0;
+          let valid = false;
+          let selfClose = false;
+          while (k < code.length) {
+            const t = code[k];
+            if (t === '{') exprD++;
+            else if (t === '}') { if (exprD > 0) exprD--; }
+            else if (exprD === 0) {
+              if (/[;?()[\]+*%]/.test(t)) break;
+              if (t === '>') { selfClose = code[k - 1] === '/'; valid = true; break; }
+            }
+            k++;
+          }
+          if (valid) {
+            if (selfClose) {
+              i = k + 1;
+              continue;
+            }
+            let after = k + 1;
+            while (after < code.length && /\s/.test(code[after])) after++;
+            if (code[after] !== '(' && code[after] !== ',') {
+              jsx.tags.push(name.toLowerCase());
+              jsx.mode = 'tag';
+              i = nameEnd;
+              continue;
+            }
+          }
+        }
+      }
+      // not a tag: fall through to default handling below
     }
 
     if (ch === '/' && code[i + 1] === '/') {
@@ -165,33 +319,36 @@ function maskStrings(code) {
     // Handle regex literals so quotes inside regex character classes (e.g. /['"]/) never trigger string mode,
     // braces inside regexes (e.g. /[{]/ or /\{/) never corrupt block brace counter, and patterns inside regexes
     // never match dynamic import/require lexers
-    if (ch === '/' && isRegexStart(code, i)) {
-      out += ch;
-      i++;
+    if (ch === '/' && !isJsxClosingTag(code, i) && isRegexStart(code, i)) {
+      // Scan-then-commit: a candidate that never closes on this line is a
+      // division operator or a JSX closing tag, never a regex literal. Blanking
+      // while scanning (the old behaviour) erased every import on the rest of
+      // the line whenever the candidate stayed open.
+      let j = i + 1;
       let inClass = false;
-      while (i < code.length) {
-        const rCh = code[i];
+      let closed = false;
+      while (j < code.length) {
+        const rCh = code[j];
         if (rCh === '\\') {
-          out += '  ';
-          i += 2;
+          if (code[j + 1] === '\n') break;
+          j += 2;
           continue;
         }
         if (rCh === '\n') break;
         if (rCh === '[') inClass = true;
         else if (rCh === ']' && inClass) inClass = false;
-        else if (rCh === '/' && !inClass) {
-          out += rCh;
-          i++;
-          while (i < code.length && /[a-z]/i.test(code[i])) {
-            out += code[i];
-            i++;
-          }
-          break;
-        }
-        out += (rCh === '\n' ? '\n' : ' ');
-        i++;
+        else if (rCh === '/' && !inClass) { closed = true; break; }
+        j++;
       }
-      continue;
+      if (closed) {
+        out += ' '.repeat(j - i + 1);
+        i = j + 1;
+        while (i < code.length && /[a-z]/i.test(code[i])) {
+          out += code[i];
+          i++;
+        }
+        continue;
+      }
     }
 
     if (ch === '"' || ch === "'" || ch === '`') {
@@ -278,9 +435,13 @@ function buildJsxContexts(code, matchIndices) {
 
     if (ch === '<') {
       const prev = i > 0 ? code[i - 1] : ' ';
-      if (/[a-zA-Z0-9_$]/.test(prev)) { i++; continue; }
-
       const isClose = code[i + 1] === '/';
+      // JSX text legitimately ends right before a close tag (`hi</p>`), so an
+      // alphanumeric prev only disqualifies OPEN tags (the `a < b` comparison
+      // case). A close tag after an identifier must still be processed or the
+      // element never pops and every later import looks JSX-textual.
+      if (!isClose && /[a-zA-Z0-9_$]/.test(prev)) { i++; continue; }
+
       const nameStart = isClose ? i + 2 : i + 1;
       let nameEnd = nameStart;
       while (nameEnd < code.length && /[a-zA-Z0-9_.:-]/.test(code[nameEnd])) nameEnd++;
@@ -386,7 +547,9 @@ const PATTERNS = [
   // 4: test framework module mocks: jest.mock('pkg'), vi.mock('pkg'), etc.
   /(?:^|[^\w.$])(?:jest|vi)\.(?:mock|requireActual|requireMock|importActual)\s*\(\s*['"`]([^'"`]+)['"`]\s*[,)]/g,
   // 5: static concatenated strings in dynamic import/require: import('a' + 'b')
-  /(?:^|[^\w.$])(?:import(?:\.meta\.resolve)?|require(?:\.resolve)?)\s*\(\s*((?:['"`][^'"`]+['"`]\s*\+\s*)+['"`][^'"`]+['"`])\s*[,)]/g
+  /(?:^|[^\w.$])(?:import(?:\.meta\.resolve)?|require(?:\.resolve)?)\s*\(\s*((?:['"`][^'"`]+['"`]\s*\+\s*)+['"`][^'"`]+['"`])\s*[,)]/g,
+  // 6: createRequire(import.meta.url)('pkg') — CJS require from ESM (#42)
+  /(?:^|[^\w.$])createRequire\s*\([^()]*\)\s*\(\s*['"`]([^'"`]+)['"`]\s*[,)]/g
 ];
 
 function getLineNumber(newlineOffsets, target) {
@@ -427,7 +590,24 @@ export function extractJsImports(sourceCode, filePath = '') {
       allMatches.push({ index: match.index, spec: match[1], isStatic, isConcat });
     }
   }
+
+  // Triple-slash reference directives live in comments, which masking erases
+  // — scan the raw source for them (#42)
+  const tsRefRe = /\/\/\/\s*<reference\s+types\s*=\s*["']([^"']+)["']/g;
+  let tsRef;
+  while ((tsRef = tsRefRe.exec(sourceCode)) !== null) {
+    const spec = tsRef[1];
+    const idx = tsRef.index;
+    allMatches.push({
+      index: idx,
+      spec,
+      isStatic: false,
+      isConcat: false,
+      lineOverride: sourceCode.slice(0, idx).split('\n').length
+    });
+  }
   const contexts = buildJsxContexts(masked, allMatches.map((m) => m.index));
+  const seenDynamicParens = new Set();
 
   for (const m of allMatches) {
     const snap = contexts.get(m.index);
@@ -440,6 +620,9 @@ export function extractJsImports(sourceCode, filePath = '') {
       : unmask(m.spec, strings).trim();
     // Dynamic template literals with interpolation
     if (rawSpec.includes('${')) {
+      const pIdx = masked.indexOf('(', m.index);
+      if (pIdx !== -1) seenDynamicParens.add(pIdx);
+      if (isLocalOrUrlDynamic(rawSpec)) continue;
       const key = `unknown:tpl:${m.index}`;
       if (!packages.has(key)) {
         packages.set(key, {
@@ -448,9 +631,10 @@ export function extractJsImports(sourceCode, filePath = '') {
           file: filePath,
           line: getLineNumber(newlineOffsets, m.index + 1),
           raw: rawSpec,
-          status: 'UNKNOWN',
+          status: 'DYNAMIC',
           risk: 'WARN',
           exists: null,
+          dynamic: true,
           message: `Statically unresolvable template literal import '${rawSpec}'`
         });
       }
@@ -458,14 +642,16 @@ export function extractJsImports(sourceCode, filePath = '') {
     }
 
     const pkg = cleanPackageName(rawSpec);
-    if (pkg && !packages.has(pkg)) {
-      packages.set(pkg, {
+    if (pkg) {
+      // Keyed by Map size: every occurrence survives, so two imports of the same
+      // package in one file both reach the scanner with their own line numbers.
+      packages.set(packages.size, {
         name: pkg,
         ecosystem: 'npm',
         file: filePath,
         // +1: separator-consuming patterns (leading \n, ;, etc.) start the match
         // one char before the keyword, so include it when counting newlines
-        line: getLineNumber(newlineOffsets, m.index + 1),
+        line: m.lineOverride || getLineNumber(newlineOffsets, m.index + 1),
         raw: rawSpec
       });
     }
@@ -478,7 +664,15 @@ export function extractJsImports(sourceCode, filePath = '') {
     const snap = contexts.get(dMatch.index);
     if (snap && isInsideJsxOrBlockFromSnapshot(snap, false)) continue;
 
-    const openParenIdx = masked.indexOf('(', dMatch.index);
+    // Anchor on the paren that immediately follows the keyword (F-17): the
+    // first '(' anywhere after the match start grabs a paren BEFORE the call
+    // itself when `import(...)` is nested in another call, e.g.
+    // console.log(import('./dep.js')) -> openParen lands on console.log's '('
+    // and rawArg swallows the whole `import('./dep.js')` expression.
+    const kwEnd = masked.slice(dMatch.index).match(/(?:require(?:\.resolve)?|import(?:\.meta\.resolve)?)\s*\(/);
+    if (!kwEnd) continue;
+    const openParenIdx = dMatch.index + kwEnd.index + kwEnd[0].length - 1;
+    if (seenDynamicParens.has(openParenIdx)) continue;
     let depth = 1;
     let closeParenIdx = -1;
     for (let i = openParenIdx + 1; i < masked.length; i++) {
@@ -513,7 +707,7 @@ export function extractJsImports(sourceCode, filePath = '') {
       }
     }
 
-    if (!isStringLiteral && !isCleanBacktick && !isStaticConcat) {
+    if (!isStringLiteral && !isCleanBacktick && !isStaticConcat && !isLocalOrUrlDynamic(rawArg)) {
       const key = `unknown:call:${dMatch.index}`;
       if (!packages.has(key)) {
         const callName = dMatch[0].trim();
@@ -523,9 +717,10 @@ export function extractJsImports(sourceCode, filePath = '') {
           file: filePath,
           line: getLineNumber(newlineOffsets, dMatch.index + 1),
           raw: `${callName}${rawArg})`,
-          status: 'UNKNOWN',
+          status: 'DYNAMIC',
           risk: 'WARN',
           exists: null,
+          dynamic: true,
           message: `Statically unresolvable dynamic import expression: '${rawArg}'`
         });
       }
@@ -550,9 +745,10 @@ export function extractJsImports(sourceCode, filePath = '') {
           file: filePath,
           line: getLineNumber(newlineOffsets, expMatch.index + 1),
           raw: `export * from ${rawArg}`,
-          status: 'UNKNOWN',
+          status: 'DYNAMIC',
           risk: 'WARN',
           exists: null,
+          dynamic: true,
           message: `Statically unresolvable dynamic export expression: '${rawArg}'`
         });
       }
