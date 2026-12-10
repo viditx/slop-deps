@@ -128,17 +128,46 @@ export function extractPackageJson(content, filePath = 'package.json') {
   return packages;
 }
 
+// A PEP 508 requirement line: a distribution name (optionally extras), an
+// optional version specifier, optional environment marker, and an optional
+// trailing comment. RST prose, directives and indented code fail this shape, so
+// a documentation `.txt` is no longer mined for package names.
+// - no whitespace before the name (requirements files start at column 0)
+// - `name = value` is an assignment, never a requirement (` == ` is allowed)
+// - a line may not end in `=` / `[` / `(` (code, not a spec)
+// - the name may not end in `.` / `-` / `_`: PEP 508 normalises those away, so a
+//   trailing dot means sentence punctuation ("PostgreSQL."), not a distribution
+const REQUIREMENT_LINE = /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?(?:\[[A-Za-z0-9,\s._-]*\])?\s*(?:(?:===|==|~=|!=|<=|>=|<|>)\s*[A-Za-z0-9.*+!_-]+(?:\s*,\s*(?:===|==|~=|!=|<=|>=|<|>)\s*[A-Za-z0-9.*+!_-]+)*)?\s*(?:;.*)?$/;
+const REQUIREMENT_TOKENS = /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?(?:\[[A-Za-z0-9,\s._-]*\])?/;
+
 export function extractRequirementsTxt(content, filePath = 'requirements.txt') {
   const packages = [];
   const cleanContent = (content || '').replace(/^\uFEFF/, '');
   const lines = cleanContent.replace(/\r\n/g, '\n').split('\n');
   for (let i = 0; i < lines.length; i++) {
-    let line = lines[i].trim();
+    // Requirements files put one requirement at column 0. Leading whitespace means
+    // indented prose or a code block (Django's docs .txt files are RST documents),
+    // so the RAW line shape is checked before trimming.
+    const rawLine = lines[i];
+    if (!/^\S/.test(rawLine)) continue;
+    let line = rawLine.trim();
     // Strip inline comments
     const commentIdx = line.indexOf('#');
     if (commentIdx !== -1) line = line.slice(0, commentIdx).trim();
 
     if (!line) continue;
+
+    // A requirements file is one PEP 508 requirement per line. Prose is not a
+    // requirement: Django's docs/ref/**/constraints.txt is an RST document whose
+    // sentences were parsed as packages ("creates", "postgresql", "for"), which
+    // reported 100+ real names as hallucinations. Reject anything that cannot be
+    // a requirement line before extracting a name.
+    if (!REQUIREMENT_LINE.test(line)) continue;
+    // An RST section underline (`--------`) follows the title it decorates; the
+    // title itself is prose, so skip a bare word immediately above a run of
+    // punctuation. Cheap structural check, no word list.
+    const next = (lines[i + 1] || '').trim();
+    if (/^[-=~^*#]{3,}$/.test(next) && /^[A-Za-z][A-Za-z0-9 _-]*$/.test(line)) continue;
 
     // Skip flags (-r, -f, -i, --extra-index-url, etc.)
     if (line.startsWith('-')) continue;
@@ -194,7 +223,18 @@ export function extractPyProjectToml(content, filePath = 'pyproject.toml') {
   const seenKeys = new Map();
 
   function parseTomlArrayItems(text, lineNum) {
-    const itemMatches = text.matchAll(/(?:"([^"\\]*(?:\\.[^"\\]*)*)"|'([^']*)')/g);
+    // PEP 735 `{ include-group = "other" }` is a reference to another group in
+    // this same file, not a requirement: the quoted value names a group, and
+    // probing it as a package reported `docs-tests` as a hallucination.
+    // Inline-table keys are never requirements either, so drop the table before
+    // matching quoted requirement strings. Strip outermost-to-innermost so a
+    // nested `{ include-group = "x" }` table cannot survive a single pass.
+    let itemText = text;
+    for (let prev = null; prev !== itemText;) {
+      prev = itemText;
+      itemText = itemText.replace(/\{[^{}]*\}/g, '');
+    }
+    const itemMatches = itemText.matchAll(/(?:"([^"\\]*(?:\\.[^"\\]*)*)"|'([^']*)')/g);
     for (const m of itemMatches) {
       const spec = (m[1] !== undefined ? m[1] : m[2]).trim();
       if (!spec || spec.startsWith('-') || spec.includes('://')) continue;
@@ -241,9 +281,11 @@ export function extractPyProjectToml(content, filePath = 'pyproject.toml') {
     const isFlitMetadata = currentSection === 'tool.flit.metadata';
 
     // PEP 621, PEP 518 [build-system], and Flit dependencies array
+    // A group/extra KEY may be quoted TOML (`"my-group" = [...]`); without the
+    // quoted alternative the whole group's requirements were silently dropped.
     if (
       (isProjectSection && /^(?:dependencies|optional-dependencies)\s*=\s*\[/i.test(line)) ||
-      (isOptionalDepsSection && /^[a-zA-Z0-9_\-\.]+\s*=\s*\[/i.test(line)) ||
+      (isOptionalDepsSection && /^(?:"[^"]*"|'[^']*'|[a-zA-Z0-9_\-\.]+)\s*=\s*\[/i.test(line)) ||
       ((isBuildSystem || isFlitMetadata) && /^requires\s*=\s*\[/i.test(line))
     ) {
       inDependenciesArray = true;
@@ -324,7 +366,7 @@ export function extractPyProjectToml(content, filePath = 'pyproject.toml') {
 
 export function extractSetupCfg(content, filePath = 'setup.cfg') {
   const packages = [];
-  const lines = content.split('\n');
+  const lines = content.split(/\r?\n/);
   let inRequiresSection = false;
   let currentSection = '';
 
@@ -393,7 +435,7 @@ export function extractSetupCfg(content, filePath = 'setup.cfg') {
 
 export function extractPipfile(content, filePath = 'Pipfile') {
   const packages = [];
-  const lines = content.split('\n');
+  const lines = content.split(/\r?\n/);
   let currentSection = '';
 
   for (let i = 0; i < lines.length; i++) {
@@ -476,9 +518,11 @@ export function extractCargoToml(content, filePath = 'Cargo.toml') {
 
   const emitInlineOrKey = (name, value, line, lineNum) => {
     const src = SOURCE_KEYS_RE.test(value);
-    const pkgM = value.match(/\bpackage\s*=\s*"([^"]+)"/);
+    // Read the rename from the raw table body before any key normalisation;
+    // TOML allows both basic ("…") and literal ('…') strings here.
+    const pkgM = value.match(/\bpackage\s*=\s*(?:"([^"]+)"|'([^']+)')/);
     if (src) return;
-    const finalName = (pkgM ? pkgM[1] : name).toLowerCase();
+    const finalName = (pkgM ? (pkgM[1] ?? pkgM[2]) : name).toLowerCase();
     if (finalName) packages.push({ name: finalName, raw: line, ecosystem: 'cargo', file: filePath, line: lineNum });
   };
 
@@ -516,8 +560,8 @@ export function extractCargoToml(content, filePath = 'Cargo.toml') {
       if (kv) {
         const k = kv[1].toLowerCase();
         if (k === 'package') {
-          const pm = kv[2].match(/"([^"]+)"/);
-          if (pm) subDep.package = pm[1];
+          const pm = kv[2].match(/^(?:"([^"]+)"|'([^']+)')/);
+          if (pm) subDep.package = pm[1] ?? pm[2];
         } else if (SOURCE_KEYS_RE.test(line)) {
           subDep.src = true;
         }
@@ -528,10 +572,12 @@ export function extractCargoToml(content, filePath = 'Cargo.toml') {
 
     if (!PLAIN_DEPS_RE.test(section)) continue;
 
-    const kv = line.match(/^([a-zA-Z0-9_-]+)\s*=\s*(.*)$/);
+    // Keys may be bare or quoted ("extra-platforms" = { … }); the rename
+    // lookup in the inline-table branch must see the unquoted local key.
+    const kv = line.match(/^(?:([a-zA-Z0-9_-]+)|"([^"]+)"|'([^']+)')\s*=\s*(.*)$/);
     if (!kv) continue;
-    const name = kv[1].toLowerCase();
-    const value = kv[2].trim();
+    const name = (kv[1] ?? kv[2] ?? kv[3]).toLowerCase();
+    const value = kv[4].trim();
 
     const sectionKeySet = seenKeys.get(section) || new Set();
     if (sectionKeySet.has(name)) {

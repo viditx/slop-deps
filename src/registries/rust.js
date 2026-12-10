@@ -90,7 +90,8 @@ export async function checkRustPackage(pkgName) {
 
     const crate = data.crate || {};
     const createdDate = crate.created_at ? new Date(crate.created_at) : null;
-    const ageDays = createdDate ? Math.floor((Date.now() - createdDate.getTime()) / 86400000) : 999;
+    const ageKnown = Boolean(createdDate) && !Number.isNaN(createdDate.getTime());
+    const ageDays = ageKnown ? Math.floor((Date.now() - createdDate.getTime()) / 86400000) : null;
     const versions = crate.num_versions ?? crate.versions_count
       ?? (Array.isArray(crate.versions) ? crate.versions.length : 0);
 
@@ -98,7 +99,9 @@ export async function checkRustPackage(pkgName) {
     let risk = 'CLEAN';
     let message = 'Legitimate published crate.';
 
-    const squat = findTyposquatCandidate(clean, 'cargo', ageDays);
+    // Unknown age must never read as "established": passing 0 keeps the
+    // candidate at suspect severity instead of silently downgrading it.
+    const squat = findTyposquatCandidate(clean, 'cargo', ageKnown ? ageDays : 0);
     if (squat && squat.severity === 'suspect') {
       status = 'SUSPICIOUS';
       risk = 'HIGH';
@@ -109,7 +112,7 @@ export async function checkRustPackage(pkgName) {
       status = 'SUSPICIOUS';
       risk = 'HIGH';
       message = 'Crate exists on crates.io, but has 0 published versions.';
-    } else if (ageDays < 30 && versions <= 2) {
+    } else if (ageKnown && ageDays < 30 && versions <= 2) {
       status = 'SUSPICIOUS';
       risk = 'HIGH';
       message = `Published recently (${ageDays}d ago) with ${versions} release(s). Review carefully.`;
@@ -123,6 +126,7 @@ export async function checkRustPackage(pkgName) {
       risk,
       exists: true,
       ageDays,
+      ageKnown,
       versionsCount: versions,
       latestVersion: crate.max_stable_version || crate.newest_version || '',
       description: crate.description || '',

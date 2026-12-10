@@ -19,7 +19,7 @@ Windows standalone binary `slopdeps-installer.exe` is also available on [Release
 [![npm version](https://img.shields.io/npm/v/slop-deps?color=cb3837)](https://www.npmjs.com/package/slop-deps)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 [![Dependencies: Zero](https://img.shields.io/badge/Dependencies-0-success.svg)](package.json)
-[![Tests: 112 Passing](https://img.shields.io/badge/Tests-112%2F112%20PASS-brightgreen.svg)](test/run-tests.js)
+[![Tests: 128 Passing](https://img.shields.io/badge/Tests-128%2F128%20PASS-brightgreen.svg)](test/run-tests.js)
 [![Node.js: >=18](https://img.shields.io/badge/Node.js-%3E%3D18-brightgreen.svg)](https://nodejs.org)
 
 ```text
@@ -242,7 +242,7 @@ Windows release binaries (`slopdeps-installer.exe`) are currently self-distribut
 
 - **Human-Directed Architecture:** Threat modeling, scanner scope, and fail-closed exit contracts defined by Vidit.
 - **AI Agent Execution:** 100% of commits, AST lexers, registry clients, and CI workflows implemented by AI agents.
-- **Verification Over Trust:** Zero code accepted without passing the automated 112-test deterministic regression suite and zero-runtime-dependency CI invariant.
+- **Verification Over Trust:** Zero code accepted without passing the automated 128-test deterministic regression suite and zero-runtime-dependency CI invariant.
 - **Red-Team Hardened:** Subjected to 3 rounds of adversarial audits to eliminate parser blindspots, TOML escapes, and secret leakage.
 - **Native Windows Release:** Inno Setup 6 installer with verified PE resource headers and SHA-256 release checksums.
 

@@ -22,7 +22,8 @@ function parseMetadata(xmlText) {
   const versionsCount = versionMatches.length;
 
   const updatedMatch = xmlText.match(/<lastUpdated>(.*?)<\/lastUpdated>/);
-  let ageDays = 999;
+  let ageDays = null;
+  let ageKnown = false;
   if (updatedMatch) {
     const raw = updatedMatch[1].trim();
     if (raw.length >= 8) {
@@ -30,13 +31,16 @@ function parseMetadata(xmlText) {
       const month = parseInt(raw.slice(4, 6), 10) - 1;
       const day = parseInt(raw.slice(6, 8), 10);
       const date = new Date(Date.UTC(year, month, day));
-      if (!isNaN(date.getTime())) {
+      // Date.UTC rolls invalid components over (month 13 -> next January)
+      // instead of producing NaN, so only a round-tripping date is known.
+      if (!isNaN(date.getTime()) && date.getUTCFullYear() === year && date.getUTCMonth() === month && date.getUTCDate() === day) {
         ageDays = Math.max(0, Math.floor((Date.now() - date.getTime()) / 86400000));
+        ageKnown = true;
       }
     }
   }
 
-  return { latest, versionsCount, ageDays };
+  return { latest, versionsCount, ageDays, ageKnown };
 }
 
 export async function checkMavenPackage(pkgCoord) {
@@ -64,7 +68,10 @@ export async function checkMavenPackage(pkgCoord) {
 
   const group = parts[0];
   const artifact = parts[1];
-  const cacheKey = `maven:${clean}`;
+  // Cache keys keep the original casing: coordinates are case-sensitive, and
+  // the offline replay in index.js keys on the name as written — a lowercased
+  // key here would silently miss there for mixed-case coordinates.
+  const cacheKey = `maven:${trimmed}`;
 
   const promise = (async () => {
     const persisted = await cacheGet(cacheKey);
@@ -96,7 +103,14 @@ export async function checkMavenPackage(pkgCoord) {
     } else if (isGoogle) {
       repoList.push(REPOS.google, REPOS.central);
     } else {
-      repoList.push(REPOS.central, REPOS.google);
+      // The Plugin Portal is a full Maven repository and many build plugins are
+      // published ONLY there under ordinary artifact names
+      // (com.adarshr:gradle-test-logger-plugin, org.shipkit:shipkit-changelog).
+      // Their group/id carries no plugin-shaped marker, so choosing Central first
+      // and never falling back reported real, published plugins as hallucinated.
+      // Probe Central and Google first for speed, then the Portal before
+      // concluding "does not exist".
+      repoList.push(REPOS.central, REPOS.google, REPOS.plugins);
     }
 
     const pathSuffix = `${group.replace(/\./g, '/')}/${artifact}/maven-metadata.xml`;
@@ -152,13 +166,15 @@ export async function checkMavenPackage(pkgCoord) {
       };
     }
 
-    const { latest, versionsCount, ageDays } = parseMetadata(metaText);
+    const { latest, versionsCount, ageDays, ageKnown } = parseMetadata(metaText);
 
     let status = 'VERIFIED';
     let risk = 'CLEAN';
     let message = 'Legitimate published Maven artifact.';
 
-    const squat = findTyposquatCandidate(clean, 'maven', ageDays);
+    // Unknown age must never read as "established": passing 0 keeps the
+    // candidate at suspect severity instead of silently downgrading it.
+    const squat = findTyposquatCandidate(clean, 'maven', ageKnown ? ageDays : 0);
     if (squat && squat.severity === 'suspect') {
       status = 'SUSPICIOUS';
       risk = 'HIGH';
@@ -169,7 +185,7 @@ export async function checkMavenPackage(pkgCoord) {
       status = 'SUSPICIOUS';
       risk = 'HIGH';
       message = 'Artifact exists on Maven registry, but has 0 published versions.';
-    } else if (ageDays < 30 && versionsCount <= 2) {
+    } else if (ageKnown && ageDays < 30 && versionsCount <= 2) {
       status = 'SUSPICIOUS';
       risk = 'HIGH';
       message = `Published recently (${ageDays}d ago) with ${versionsCount} release(s). Review carefully.`;
@@ -182,6 +198,7 @@ export async function checkMavenPackage(pkgCoord) {
       risk,
       exists: true,
       ageDays,
+      ageKnown,
       versionsCount,
       latestVersion: latest,
       repo: foundRepo,

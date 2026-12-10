@@ -206,6 +206,9 @@ export function addPopularEntries(ecosystem, names) {
     if (!CORPUS_EXACT[ecosystem].has(canonical)) {
       CORPUS_EXACT[ecosystem].add(canonical);
       CORPUS[ecosystem].push({ canonical, normalized: normalizeName(canonical) });
+      // Keep the separator-canonical index in step, or the same package
+      // spelled with the other separator reads as a zero-distance squat.
+      CORPUS_CANON[ecosystem].add(sepCanonical(canonical));
     }
   }
 }
@@ -247,10 +250,10 @@ export function isPopularPackage(name, ecosystem, externalCorpus = null) {
   return false;
 }
 
-export function findTyposquatCandidate(name, ecosystem, ageDays = Infinity, externalCorpus = null) {
+export function findTyposquatCandidate(name, ecosystem, ageDays = null, externalCorpus = null) {
   if (typeof ageDays === 'object' && ageDays !== null) {
     externalCorpus = ageDays;
-    ageDays = Infinity;
+    ageDays = null;
   }
   const corpus = (externalCorpus && Array.isArray(externalCorpus[ecosystem]))
     ? externalCorpus[ecosystem].map(item => (typeof item === 'string' ? { canonical: item, normalized: normalizeName(item.startsWith('@') ? item.slice(item.indexOf('/') + 1) : item) } : item))

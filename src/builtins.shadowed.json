@@ -1,0 +1,658 @@
+{
+  "generatedAt": "2026-12-10T19:07:10.232Z",
+  "policy": {
+    "npm": "kept: core resolves before node_modules, so the published package is unreachable from source",
+    "pypi": "dropped: an installable name must be probed, never silently blessed",
+    "cargo": "dropped: a published crate can never be a toolchain builtin",
+    "maven": "dropped: a published coordinates can never be a toolchain builtin",
+    "pypiMap": "every import->distribution claim must resolve to an existing PyPI project"
+  },
+  "npm": [
+    "assert",
+    "async_hooks",
+    "buffer",
+    "child_process",
+    "cluster",
+    "console",
+    "constants",
+    "crypto",
+    "dgram",
+    "diagnostics_channel",
+    "dns",
+    "domain",
+    "events",
+    "fs",
+    "http",
+    "http2",
+    "https",
+    "inspector",
+    "module",
+    "net",
+    "os",
+    "path",
+    "perf_hooks",
+    "process",
+    "punycode",
+    "querystring",
+    "readline",
+    "repl",
+    "stream",
+    "string_decoder",
+    "sys",
+    "timers",
+    "tls",
+    "trace_events",
+    "tty",
+    "url",
+    "util",
+    "v8",
+    "vm",
+    "wasi",
+    "zlib"
+  ],
+  "pypi": [
+    "antigravity",
+    "argparse",
+    "ast",
+    "asyncio",
+    "calendar",
+    "chunk",
+    "compiler",
+    "configparser",
+    "contextvars",
+    "csv",
+    "ctypes",
+    "dataclasses",
+    "datetime",
+    "dis",
+    "distutils",
+    "email",
+    "enum",
+    "formatter",
+    "functools",
+    "graphlib",
+    "hashlib",
+    "hmac",
+    "html",
+    "htmlparser",
+    "http",
+    "importlib",
+    "io",
+    "ipaddress",
+    "logging",
+    "mailbox",
+    "modulefinder",
+    "multiprocessing",
+    "new",
+    "numbers",
+    "parser",
+    "pathlib",
+    "readline",
+    "repr",
+    "resource",
+    "secrets",
+    "select",
+    "selectors",
+    "sets",
+    "shelve",
+    "signal",
+    "ssl",
+    "statistics",
+    "thread",
+    "time",
+    "token",
+    "typing",
+    "unittest",
+    "uuid",
+    "wave",
+    "wsgiref",
+    "xmlrpclib"
+  ],
+  "cargo": [
+    "bench",
+    "proc_macro2",
+    "quote",
+    "syn"
+  ],
+  "maven": [
+    "org.jetbrains.kotlin:kotlin-reflect",
+    "org.jetbrains.kotlin:kotlin-stdlib",
+    "org.jetbrains.kotlin:kotlin-test"
+  ],
+  "pypiMapInvalid": [],
+  "details": {
+    "npm": [
+      {
+        "name": "assert",
+        "latest": "2.1.0",
+        "description": ""
+      },
+      {
+        "name": "async_hooks",
+        "latest": "1.0.0",
+        "description": "squat for node core module"
+      },
+      {
+        "name": "buffer",
+        "latest": "6.0.3",
+        "description": ""
+      },
+      {
+        "name": "child_process",
+        "latest": "1.0.2",
+        "description": "This package name is not currently in use, but was formerly occupied by another "
+      },
+      {
+        "name": "cluster",
+        "latest": "0.7.7",
+        "description": ""
+      },
+      {
+        "name": "console",
+        "latest": "0.7.2",
+        "description": ""
+      },
+      {
+        "name": "constants",
+        "latest": "0.0.2",
+        "description": "Small library for defining constants for your modules"
+      },
+      {
+        "name": "crypto",
+        "latest": "1.0.1",
+        "description": "This package is no longer supported and has been deprecated. To avoid malicious "
+      },
+      {
+        "name": "dgram",
+        "latest": "1.0.1",
+        "description": "This package name is not currently in use, but was formerly occupied by another "
+      },
+      {
+        "name": "diagnostics_channel",
+        "latest": "1.1.0",
+        "description": "Exposes a polyfill for the Node.js module diagnostics_channel"
+      },
+      {
+        "name": "dns",
+        "latest": "0.2.2",
+        "description": ""
+      },
+      {
+        "name": "domain",
+        "latest": "0.0.1",
+        "description": "domain for javascript"
+      },
+      {
+        "name": "events",
+        "latest": "3.3.0",
+        "description": ""
+      },
+      {
+        "name": "fs",
+        "latest": "0.0.1-security",
+        "description": "This package name is not currently in use, but was formerly occupied by another "
+      },
+      {
+        "name": "http",
+        "latest": "0.0.1-security",
+        "description": "security holding package"
+      },
+      {
+        "name": "http2",
+        "latest": "3.3.7",
+        "description": ""
+      },
+      {
+        "name": "https",
+        "latest": "1.0.0",
+        "description": "https mediation"
+      },
+      {
+        "name": "inspector",
+        "latest": "0.5.0",
+        "description": ""
+      },
+      {
+        "name": "module",
+        "latest": "2.0.0",
+        "description": ""
+      },
+      {
+        "name": "net",
+        "latest": "1.0.2",
+        "description": "Globalizes the 'net' module functions"
+      },
+      {
+        "name": "os",
+        "latest": "0.1.2",
+        "description": ""
+      },
+      {
+        "name": "path",
+        "latest": "0.12.7",
+        "description": "Node.JS path module"
+      },
+      {
+        "name": "perf_hooks",
+        "latest": "0.0.1",
+        "description": "placeholder for Node core module"
+      },
+      {
+        "name": "process",
+        "latest": "0.11.10",
+        "description": ""
+      },
+      {
+        "name": "punycode",
+        "latest": "2.3.1",
+        "description": ""
+      },
+      {
+        "name": "querystring",
+        "latest": "0.2.1",
+        "description": "Node's querystring module for all engines."
+      },
+      {
+        "name": "readline",
+        "latest": "1.3.0",
+        "description": ""
+      },
+      {
+        "name": "repl",
+        "latest": "0.1.3",
+        "description": "A simple fast template libray."
+      },
+      {
+        "name": "stream",
+        "latest": "0.0.3",
+        "description": "Node.js streams in the browser"
+      },
+      {
+        "name": "string_decoder",
+        "latest": "1.4.0",
+        "description": ""
+      },
+      {
+        "name": "sys",
+        "latest": "0.0.1",
+        "description": "Fixes using sys in your libraries without require all of Node to not depreciate "
+      },
+      {
+        "name": "timers",
+        "latest": "0.1.1",
+        "description": "A tiny cron-like tools for humman."
+      },
+      {
+        "name": "tls",
+        "latest": "0.0.1",
+        "description": "[![Build Status](https://secure.travis-ci.org/rolandpoulter/js-utils.png)](http:"
+      },
+      {
+        "name": "trace_events",
+        "latest": "0.0.1",
+        "description": ""
+      },
+      {
+        "name": "tty",
+        "latest": "1.0.1",
+        "description": "This package name is not currently in use, but was formerly occupied by another "
+      },
+      {
+        "name": "url",
+        "latest": "0.11.4",
+        "description": ""
+      },
+      {
+        "name": "util",
+        "latest": "0.12.5",
+        "description": "Node.js's util module for all engines"
+      },
+      {
+        "name": "v8",
+        "latest": "0.1.0",
+        "description": "v8"
+      },
+      {
+        "name": "vm",
+        "latest": "0.1.0",
+        "description": "NodeJS Core Module Extended"
+      },
+      {
+        "name": "wasi",
+        "latest": "0.0.6",
+        "description": ""
+      },
+      {
+        "name": "zlib",
+        "latest": "1.0.5",
+        "description": ""
+      }
+    ],
+    "pypi": [
+      {
+        "name": "antigravity",
+        "latest": "0.1",
+        "description": "A really simple module that allow everyone to do \"import antigravity\""
+      },
+      {
+        "name": "argparse",
+        "latest": "1.4.0",
+        "description": "Python command-line parsing library"
+      },
+      {
+        "name": "ast",
+        "latest": "0.0.2",
+        "description": "Conversion between protobuf3 and srcML."
+      },
+      {
+        "name": "asyncio",
+        "latest": "4.0.0",
+        "description": "Deprecated backport of asyncio; use the stdlib package instead"
+      },
+      {
+        "name": "calendar",
+        "latest": "1.11.4",
+        "description": "Calendrical calculation modules"
+      },
+      {
+        "name": "chunk",
+        "latest": "2.0.0",
+        "description": "A dot-accessible dictionary (a la JavaScript objects)"
+      },
+      {
+        "name": "compiler",
+        "latest": "0.2.0",
+        "description": "A data integrity check library"
+      },
+      {
+        "name": "configparser",
+        "latest": "7.3.0",
+        "description": "Updated configparser from stdlib for earlier Pythons."
+      },
+      {
+        "name": "contextvars",
+        "latest": "2.4",
+        "description": "PEP 567 Backport"
+      },
+      {
+        "name": "csv",
+        "latest": "1.0",
+        "description": "Fast CSV Parser for Python"
+      },
+      {
+        "name": "ctypes",
+        "latest": "1.0.2",
+        "description": "create and manipulate C data types in Python, call functions in shared libraries"
+      },
+      {
+        "name": "dataclasses",
+        "latest": "0.8",
+        "description": "A backport of the dataclasses module for Python 3.6"
+      },
+      {
+        "name": "datetime",
+        "latest": "6.0",
+        "description": "This package provides a DateTime data type, as known from Zope. Unless you need "
+      },
+      {
+        "name": "dis",
+        "latest": "1.0.1",
+        "description": "A simple test"
+      },
+      {
+        "name": "distutils",
+        "latest": "1.0",
+        "description": "Python Distribution Utilities"
+      },
+      {
+        "name": "email",
+        "latest": "4.0.2",
+        "description": "Standalone email package"
+      },
+      {
+        "name": "enum",
+        "latest": "0.4.7",
+        "description": "Robust enumerated type support in Python."
+      },
+      {
+        "name": "formatter",
+        "latest": "1.0.3",
+        "description": "A Python source formatter that uses the tokenize library\nto ensure correctness"
+      },
+      {
+        "name": "functools",
+        "latest": "0.5",
+        "description": "Fast tools for functional programming"
+      },
+      {
+        "name": "graphlib",
+        "latest": "0.9.5",
+        "description": "Graph API"
+      },
+      {
+        "name": "hashlib",
+        "latest": "20081119",
+        "description": "Secure hash and message digest algorithm library"
+      },
+      {
+        "name": "hmac",
+        "latest": "20101005",
+        "description": "HMAC (Keyed-Hashing for Message Authentication) Python module."
+      },
+      {
+        "name": "html",
+        "latest": "1.16",
+        "description": "simple, elegant HTML, XHTML and XML generation"
+      },
+      {
+        "name": "htmlparser",
+        "latest": "0.0.2",
+        "description": "Backport of HTMLParser from python 2.7"
+      },
+      {
+        "name": "http",
+        "latest": "0.02",
+        "description": "HTTP library for Python"
+      },
+      {
+        "name": "importlib",
+        "latest": "1.0.4",
+        "description": "Backport of importlib.import_module() from Python 2.7"
+      },
+      {
+        "name": "io",
+        "latest": "0.0.1",
+        "description": ""
+      },
+      {
+        "name": "ipaddress",
+        "latest": "1.0.23",
+        "description": "IPv4/IPv6 manipulation library"
+      },
+      {
+        "name": "logging",
+        "latest": "0.4.9.6",
+        "description": "A logging module for Python"
+      },
+      {
+        "name": "mailbox",
+        "latest": "0.4",
+        "description": "Python IMAP for Humans"
+      },
+      {
+        "name": "modulefinder",
+        "latest": "0.2",
+        "description": "A module finder."
+      },
+      {
+        "name": "multiprocessing",
+        "latest": "2.6.2.1",
+        "description": "Backport of the multiprocessing package to Python 2.4 and 2.5"
+      },
+      {
+        "name": "new",
+        "latest": "1.0",
+        "description": "UNKNOWN"
+      },
+      {
+        "name": "numbers",
+        "latest": "0.1",
+        "description": "interesting numbers!"
+      },
+      {
+        "name": "parser",
+        "latest": "0.1",
+        "description": "General use parser library"
+      },
+      {
+        "name": "pathlib",
+        "latest": "1.0.1",
+        "description": "Object-oriented filesystem paths"
+      },
+      {
+        "name": "readline",
+        "latest": "6.2.4.2",
+        "description": "The standard Python readline extension statically linked against the GNU readlin"
+      },
+      {
+        "name": "repr",
+        "latest": "0.3.1",
+        "description": "A shortcut to generate __repr__ methods for python classes"
+      },
+      {
+        "name": "resource",
+        "latest": "0.2.1",
+        "description": "A Python library concentrated on the Resource layer of RESTful APIs."
+      },
+      {
+        "name": "secrets",
+        "latest": "1.0.2",
+        "description": "Scripts to manage LDAP users and change LDAP passwords"
+      },
+      {
+        "name": "select",
+        "latest": "0.0.1",
+        "description": "CSS selectors for parsing html on the command line"
+      },
+      {
+        "name": "selectors",
+        "latest": "0.0.14",
+        "description": "API to extract content from HTML & XML documents"
+      },
+      {
+        "name": "sets",
+        "latest": "0.3.2",
+        "description": "Read datasets in a standard way."
+      },
+      {
+        "name": "shelve",
+        "latest": "0.0.1",
+        "description": "Shelve changes for source code repositories similar to `git stash`."
+      },
+      {
+        "name": "signal",
+        "latest": "0.1",
+        "description": "Send SMS messages via ADB and your Android phone. Comes with a CLI."
+      },
+      {
+        "name": "ssl",
+        "latest": "1.16",
+        "description": "SSL wrapper for socket objects (2.3, 2.4, 2.5 compatible)"
+      },
+      {
+        "name": "statistics",
+        "latest": "1.0.3.5",
+        "description": "A Python 2.* port of 3.4 Statistics Module"
+      },
+      {
+        "name": "thread",
+        "latest": "2.0.6",
+        "description": "Threading module extension"
+      },
+      {
+        "name": "time",
+        "latest": "1.0.0",
+        "description": "Conversion of given time input into proper format"
+      },
+      {
+        "name": "token",
+        "latest": "1.8.6",
+        "description": "Token client to REST Apis"
+      },
+      {
+        "name": "typing",
+        "latest": "3.10.0.0",
+        "description": "Type Hints for Python"
+      },
+      {
+        "name": "unittest",
+        "latest": "0.0",
+        "description": ""
+      },
+      {
+        "name": "uuid",
+        "latest": "1.30",
+        "description": "UUID object and generation functions (Python 2.3 or higher)"
+      },
+      {
+        "name": "wave",
+        "latest": "0.1.0",
+        "description": "Whole architecture verification."
+      },
+      {
+        "name": "wsgiref",
+        "latest": "0.1.2",
+        "description": "WSGI (PEP 333) Reference Library"
+      },
+      {
+        "name": "xmlrpclib",
+        "latest": "1.0.1",
+        "description": "Stand-alone distribution of xmlrpclib."
+      }
+    ],
+    "cargo": [
+      {
+        "name": "bench",
+        "latest": "1.1.0",
+        "description": "Run a program, measure execution time and print statistics.\n"
+      },
+      {
+        "name": "proc_macro2",
+        "latest": "1.0.107",
+        "description": "A substitute implementation of the compiler's `proc_macro` API to decouple token"
+      },
+      {
+        "name": "quote",
+        "latest": "1.0.47",
+        "description": "Quasi-quoting macro quote!(...)"
+      },
+      {
+        "name": "syn",
+        "latest": "3.0.10",
+        "description": "Parser for Rust source code"
+      }
+    ],
+    "maven": [
+      {
+        "name": "org.jetbrains.kotlin:kotlin-reflect",
+        "latest": "2.5.0",
+        "description": ""
+      },
+      {
+        "name": "org.jetbrains.kotlin:kotlin-stdlib",
+        "latest": "2.5.0",
+        "description": ""
+      },
+      {
+        "name": "org.jetbrains.kotlin:kotlin-test",
+        "latest": "2.5.0",
+        "description": ""
+      }
+    ],
+    "pypiMap": {
+      "total": 54,
+      "bad": [],
+      "unverified": []
+    }
+  }
+}

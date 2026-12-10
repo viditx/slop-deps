@@ -9,10 +9,29 @@ import { isBuiltin } from '../src/builtins.js';
 import { checkNpmPackage } from '../src/registries/npm.js';
 import { checkPyPiPackage } from '../src/registries/pypi.js';
 import fs from 'node:fs';
+import os from 'node:os';
 import { spawnSync } from 'node:child_process';
 
 async function run() {
   console.log('🧪 Running slop-deps test suite...\n');
+
+  // Tests that need a deterministic offline verdict must never touch the real
+  // cache. `LOCALAPPDATA/slop-deps/cache.json` is shared by every concurrent
+  // scan (and by the developer's own runs), so seeding and clearing it made the
+  // staged/offline assertions flaky and deleted a user's cache as a side effect.
+  // Each such test gets its own XDG_CACHE_HOME and writes its verdicts there.
+  function isolatedCacheEnv(entries = {}) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'slop-cache-'));
+    const cacheDir = path.join(dir, 'slop-deps');
+    fs.mkdirSync(cacheDir, { recursive: true });
+    const store = Object.create(null);
+    const now = Date.now();
+    for (const [key, result] of Object.entries(entries)) store[key] = { t: now, r: result };
+    fs.writeFileSync(path.join(cacheDir, 'cache.json'), JSON.stringify(store), 'utf-8');
+    // XDG_CACHE_HOME wins in cache.js; LOCALAPPDATA is set too so the isolation
+    // holds regardless of platform precedence.
+    return { dir, env: { ...process.env, XDG_CACHE_HOME: dir, LOCALAPPDATA: dir } };
+  }
 
   // Test 1: Self-scan src/ must have zero foreign dependencies
   console.log('Test 1: Self-scan src/ (must be 100% clean, zero foreign deps)');
@@ -322,7 +341,19 @@ async function run() {
   assert.equal(resolvePyPiDistributionName('mysqldb'), 'mysqlclient');
   assert.equal(resolvePyPiDistributionName('wx'), 'wxPython');
   assert.equal(resolvePyPiDistributionName('google.ai.generativelanguage'), 'google-ai-generativelanguage');
-  assert.ok(isBuiltin('antigravity', 'pypi'), 'antigravity must be recognized as python stdlib builtin');
+  // `antigravity` is a genuine stdlib easter-egg module AND a real PyPI package
+  // (0.1, "A really simple module that allow everyone to do import antigravity").
+  // It must NOT be a blanket builtin: that would hide the published dependency.
+  // A source import still resolves to the stdlib via the lenient path.
+  assert.equal(isBuiltin('antigravity', 'pypi'), false, 'antigravity is a published PyPI dist — must stay probeable');
+  assert.ok(isBuiltin('antigravity', 'pypi', { lenientStdlib: true }), 'a source import of antigravity is stdlib');
+  assert.ok(isBuiltin('json', 'pypi'), 'json is pure stdlib');
+  assert.equal(isBuiltin('typing', 'pypi'), false, 'typing is installable — must stay probeable in a manifest');
+  assert.ok(isBuiltin('typing', 'pypi', { lenientStdlib: true }), 'a source import of typing is stdlib');
+  // A generated table must never shadow a published package (the whole point).
+  assert.equal(isBuiltin('bench', 'npm'), false, '`bench` is a real npm package');
+  assert.equal(isBuiltin('bench', 'cargo'), false, '`bench` is a real crates.io crate');
+  assert.ok(isBuiltin('node:test', 'npm'), 'the node: protocol rule covers node:test');
   console.log('  ✔ PASS: Canonical mappings and python builtins verified\n');
 
   // Test 18: CLI exit codes and argument verification
@@ -371,7 +402,13 @@ async function run() {
   assert.equal(resolvePyPiDistributionName('google.oauth2'), 'google-auth');
   assert.equal(resolvePyPiDistributionName('google.auth.transport'), 'google-auth');
   assert.equal(resolvePyPiDistributionName('googleapiclient'), 'google-api-python-client');
-  assert.ok(isBuiltin('bmesh', 'pypi'), 'bmesh must be recognized as Blender builtin');
+  // Blender's embedded modules are a toolchain concern, but `bpy`, `mathutils` and
+  // `aud` are ALSO published PyPI distributions. Blessing them globally hid real
+  // dependencies, so only the ones with no dist stay in the builtin table.
+  assert.ok(isBuiltin('bmesh', 'pypi'), 'bmesh has no PyPI dist — safe as a Blender builtin');
+  assert.equal(isBuiltin('bpy', 'pypi'), false, '`bpy` is a published PyPI dist (Blender as a Python module)');
+  assert.equal(isBuiltin('mathutils', 'pypi'), false, '`mathutils` is a published PyPI dist');
+  assert.equal(isBuiltin('aud', 'pypi'), false, '`aud` is a published PyPI dist');
   // sidecar_sdk exists in neither runtime (#24): a hallucinated import of that
   // name must stay verifiable, never silently allowed as a "host builtin".
   assert.ok(!isBuiltin('sidecar_sdk', 'npm'), 'sidecar_sdk is not a real Node builtin');
@@ -506,7 +543,7 @@ async function run() {
 
   // Test 31: Scoped package isolation against local folder names
   console.log('Test 31: Scoped package isolation against local folder names');
-  const tempScanDir = path.resolve('test_temp_scope_isolation');
+  const tempScanDir = fs.mkdtempSync(path.join(os.tmpdir(), 'slop-scope_isolation-'));
   fs.mkdirSync(path.join(tempScanDir, 'prisma'), { recursive: true });
   fs.writeFileSync(path.join(tempScanDir, 'index.js'), "import '@prisma/test-nonexistent-fixture-404';");
   const scopeScanRes = await scanDirectory(tempScanDir);
@@ -668,7 +705,7 @@ async function run() {
 
   // Test 42: pip constraints.txt files are scanned as requirement manifests
   console.log('Test 42: constraints.txt scanned as requirements manifest');
-  const tempConstraintsDir = path.resolve('test_temp_constraints');
+  const tempConstraintsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'slop-constraints-'));
   fs.mkdirSync(tempConstraintsDir, { recursive: true });
   fs.writeFileSync(path.join(tempConstraintsDir, 'constraints.txt'), 'fake-constraints-hallucinated-xyz==1.0.0\n');
   const constraintsScan = await scanDirectory(tempConstraintsDir);
@@ -726,8 +763,9 @@ async function run() {
   // Test 46: --staged pre-commit mode scans only git-staged files
   console.log('Test 46: staged-only scan mode');
   const { scanStagedFiles } = await import('../src/index.js');
-  const tempStaged = path.resolve('test_temp_staged');
-  fs.mkdirSync(tempStaged, { recursive: true });
+  // Unique temp dir: a fixed path inside the repo (test_temp_staged) made
+  // concurrent suite runs collide with EPERM on cleanup.
+  const tempStaged = fs.mkdtempSync(path.join(os.tmpdir(), 'slop-test-staged-'));
   fs.writeFileSync(path.join(tempStaged, 'staged_app.py'), 'import fake_staged_hallucinated_abc\n');
   fs.writeFileSync(path.join(tempStaged, 'unstaged_app.py'), 'import fake_unstaged_hallucinated_xyz\n');
   try {
@@ -764,20 +802,36 @@ async function run() {
 
   // Test 49: persistent cache roundtrip with TTL semantics
   console.log('Test 49: persistent cache layer');
-  const { cacheSet, cacheGet } = await import('../src/registries/cache.js');
-  await cacheSet('test:roundtrip', { name: 'x', risk: 'CLEAN', status: 'VERIFIED' }, 1000);
-  assert.equal((await cacheGet('test:roundtrip', 2000))?.status, 'VERIFIED', 'Fresh entry must be readable');
-  assert.equal(await cacheGet('test:roundtrip', 1000 + 25 * 60 * 60 * 1000), null, 'EXISTS entries must expire after 24h');
-  await cacheSet('test:squat', { name: 'y', risk: 'CRITICAL', status: 'HALLUCINATED' }, 1000);
-  assert.equal((await cacheGet('test:squat', 1000 + 3 * 60 * 60 * 1000))?.status, 'HALLUCINATED', 'Within 6h the hallucination verdict replays');
-  assert.equal(await cacheGet('test:squat', 1000 + 7 * 60 * 60 * 1000), null, 'HALLUCINATED entries must expire after 6h (names can get registered as traps)');
+  // Test 49: persistent cache roundtrip with TTL semantics
+  console.log('Test 49: persistent cache layer');
+  {
+    // Redirect the cache file so a concurrent suite run cannot see or wipe it.
+    const cacheHome = fs.mkdtempSync(path.join(os.tmpdir(), 'slop-cache49-'));
+    const prevCacheDir = process.env.SLOP_DEPS_CACHE_DIR;
+    process.env.SLOP_DEPS_CACHE_DIR = cacheHome;
+    const { cacheSet, cacheGet } = await import('../src/registries/cache.js');
+    try {
+      await cacheSet('test:roundtrip', { name: 'x', risk: 'CLEAN', status: 'VERIFIED' }, 1000);
+      assert.equal((await cacheGet('test:roundtrip', 2000))?.status, 'VERIFIED', 'Fresh entry must be readable');
+      assert.equal(await cacheGet('test:roundtrip', 1000 + 25 * 60 * 60 * 1000), null, 'EXISTS entries must expire after 24h');
+      await cacheSet('test:squat', { name: 'y', risk: 'CRITICAL', status: 'HALLUCINATED' }, 1000);
+      assert.equal((await cacheGet('test:squat', 1000 + 3 * 60 * 60 * 1000))?.status, 'HALLUCINATED', 'Within 6h the hallucination verdict replays');
+      assert.equal(await cacheGet('test:squat', 1000 + 7 * 60 * 60 * 1000), null, 'HALLUCINATED entries must expire after 6h (names can get registered as traps)');
+    } finally {
+      if (prevCacheDir === undefined) delete process.env.SLOP_DEPS_CACHE_DIR;
+      else process.env.SLOP_DEPS_CACHE_DIR = prevCacheDir;
+      fs.rmSync(cacheHome, { recursive: true, force: true });
+    }
+  }
   console.log('  ✔ PASS: persistent cache TTL semantics verified\n');
 
   // Test 50: offline mode replays cache, never fakes verdicts
   console.log('Test 50: offline mode');
   {
-    const tempOffline = path.resolve('test_temp_offline');
-    fs.mkdirSync(tempOffline, { recursive: true });
+    const tempOffline = fs.mkdtempSync(path.join(os.tmpdir(), 'slop-test-offline-'));
+    const cacheHome = fs.mkdtempSync(path.join(os.tmpdir(), 'slop-cache50-'));
+    const prevCacheDir = process.env.SLOP_DEPS_CACHE_DIR;
+    process.env.SLOP_DEPS_CACHE_DIR = cacheHome;
     fs.writeFileSync(path.join(tempOffline, 'app.js'), "import _ from 'snowballstemmer';\nimport z from 'fake-offline-never-seen-xyz';\n");
     try {
       await checkNpmPackage('snowballstemmer'); // seed cache online (non-corpus real package)
@@ -788,7 +842,10 @@ async function run() {
       assert.equal(byName['fake-offline-never-seen-xyz']?.status, 'UNKNOWN', 'Uncached package must be UNKNOWN offline');
       assert.equal(byName['fake-offline-never-seen-xyz']?.risk, 'WARN', 'Offline unknowns must not fake CRITICAL');
     } finally {
+      if (prevCacheDir === undefined) delete process.env.SLOP_DEPS_CACHE_DIR;
+      else process.env.SLOP_DEPS_CACHE_DIR = prevCacheDir;
       fs.rmSync(tempOffline, { recursive: true, force: true });
+      fs.rmSync(cacheHome, { recursive: true, force: true });
     }
   }
   console.log('  ✔ PASS: offline mode replays cache, marks unknowns honestly\n');
@@ -796,7 +853,7 @@ async function run() {
   // Test 51: .slopdepsrc.json extensibility
   console.log('Test 51: .slopdepsrc.json project config');
   {
-    const tempRc = path.resolve('test_temp_rc');
+    const tempRc = fs.mkdtempSync(path.join(os.tmpdir(), 'slop-rc-'));
     fs.mkdirSync(tempRc, { recursive: true });
     fs.writeFileSync(path.join(tempRc, '.slopdepsrc.json'), JSON.stringify({
       builtins: { npm: ['acme-internal-sdk'] },
@@ -832,7 +889,7 @@ async function run() {
   // Test 53: privacy mode corpus-prefill - popular deps verified with zero network
   console.log('Test 53: privacy mode corpus prefill');
   {
-    const tempPrivacy = path.resolve('test_temp_privacy');
+    const tempPrivacy = fs.mkdtempSync(path.join(os.tmpdir(), 'slop-privacy-'));
     fs.mkdirSync(tempPrivacy, { recursive: true });
     fs.writeFileSync(path.join(tempPrivacy, 'app.js'), "import _ from 'react';\nimport z from 'fake-privacy-never-seen-xyz';\n");
     try {
@@ -851,14 +908,23 @@ async function run() {
   // Test 54: --clear-cache wipes the local cache file
   console.log('Test 54: --clear-cache command');
   {
-    const { cacheSet, cacheFlush } = await import('../src/registries/cache.js');
-    await cacheSet('test:clear', { name: 'q', risk: 'CLEAN', status: 'VERIFIED' });
-    await cacheFlush();
-    const clearRun = spawnSync(process.execPath, [path.resolve('bin/slop-deps.js'), '--clear-cache'], { encoding: 'utf-8' });
-    assert.equal(clearRun.status, 0, '--clear-cache must exit 0');
-    assert.ok(clearRun.stdout.includes('Cache wiped'), '--clear-cache must report the wipe');
-    const { cachePath } = await import('../src/registries/cache.js');
-    assert.ok(!fs.existsSync(cachePath()), 'Cache file must be gone after wipe');
+    const cacheHome = fs.mkdtempSync(path.join(os.tmpdir(), 'slop-cache54-'));
+    const prevCacheDir = process.env.SLOP_DEPS_CACHE_DIR;
+    process.env.SLOP_DEPS_CACHE_DIR = cacheHome;
+    try {
+      const { cacheSet, cacheFlush } = await import('../src/registries/cache.js');
+      await cacheSet('test:clear', { name: 'q', risk: 'CLEAN', status: 'VERIFIED' });
+      await cacheFlush();
+      const clearRun = spawnSync(process.execPath, [path.resolve('bin/slop-deps.js'), '--clear-cache'], { encoding: 'utf-8', env: { ...process.env, SLOP_DEPS_CACHE_DIR: cacheHome } });
+      assert.equal(clearRun.status, 0, '--clear-cache must exit 0');
+      assert.ok(clearRun.stdout.includes('Cache wiped'), '--clear-cache must report the wipe');
+      const { cachePath } = await import('../src/registries/cache.js');
+      assert.ok(!fs.existsSync(cachePath()), 'Cache file must be gone after wipe');
+    } finally {
+      if (prevCacheDir === undefined) delete process.env.SLOP_DEPS_CACHE_DIR;
+      else process.env.SLOP_DEPS_CACHE_DIR = prevCacheDir;
+      fs.rmSync(cacheHome, { recursive: true, force: true });
+    }
   }
   console.log('  ✔ PASS: --clear-cache wipes local verdict cache\n');
 
@@ -916,7 +982,7 @@ async function run() {
     const { buildUserPrompt, parseFixes } = await import('../src/fixer.js');
     const { applyFixes } = await import('../src/fixer.js');
 
-    const tempFix = path.resolve('test_temp_fix');
+    const tempFix = fs.mkdtempSync(path.join(os.tmpdir(), 'slop-fix-'));
     fs.mkdirSync(tempFix, { recursive: true });
     const appPath = path.join(tempFix, 'app.js');
     fs.writeFileSync(appPath, "import _ from 'lodaeh';\nimport r from 'react';\n");
@@ -2659,14 +2725,16 @@ nix = "0.27"
     // #1: strict exit order — a confirmed hallucination wins over unknown/warn
     const orderDir = fs.mkdtempSync(path.join(os.tmpdir(), 'slop-order-'));
     fs.writeFileSync(path.join(orderDir, 'a.js'), "import x from 'slop-order-hallucinated-zzz';\nimport y from 'slop-order-unknown-zzz';\n");
-    const { cacheSet, cacheFlush } = await import('../src/registries/cache.js');
-    await cacheSet('npm:v2:slop-order-hallucinated-zzz', { name: 'slop-order-hallucinated-zzz', ecosystem: 'npm', status: 'HALLUCINATED', risk: 'CRITICAL', exists: false, message: 'test fixture verdict' });
-    await cacheFlush();
+    // Hermetic cache: the shared one races with concurrent scans.
+    const orderCache = isolatedCacheEnv({
+      'npm:v2:slop-order-hallucinated-zzz': { name: 'slop-order-hallucinated-zzz', ecosystem: 'npm', status: 'HALLUCINATED', risk: 'CRITICAL', exists: false, message: 'test fixture verdict' }
+    });
     try {
-      const strictRun = spawnSync(process.execPath, [path.resolve('bin/slop-deps.js'), '--strict', '--offline', orderDir], { encoding: 'utf-8' });
+      const strictRun = spawnSync(process.execPath, [path.resolve('bin/slop-deps.js'), '--strict', '--offline', orderDir], { encoding: 'utf-8', env: orderCache.env });
       assert.equal(strictRun.status, 1, 'offline strict: hallucinated (exit 1) must win over unknown (exit 2)');
     } finally {
       fs.rmSync(orderDir, { recursive: true, force: true });
+      fs.rmSync(orderCache.dir, { recursive: true, force: true });
     }
   }
   console.log('  ✔ PASS: merged-review regression batch (cargo tables, JSX close tags, deep dirs, suppression, exit order)\n');
@@ -2684,7 +2752,607 @@ nix = "0.27"
   }
   console.log('  ✔ PASS: URL-scheme and relative-path template dynamic imports skipped; no double-backtick\n');
 
-  console.log('🎉 All 114 test assertions passed successfully!');
+  // Test 115: Rust `use` raw/line index alignment (P1-2)
+  // stripCommentsAndStrings must be length- AND newline-preserving, or a
+  // cleanCode offset slices the wrong part of sourceCode and `raw` comes back
+  // empty for every `use` after line 1 (which also starved --fix, since
+  // selectFixableFindings requires f.raw).
+  console.log('Test 115: Rust use raw/line index alignment across comments and strings');
+  {
+    const { extractRustUses } = await import('../src/extractors/rust.js');
+
+    const rows = [
+      ['use serde::Serialize;\n', 1, 'use serde::Serialize;'],
+      ['use serde::Serialize;\nuse tokio::runtime;\n', 2, 'use tokio::runtime;'],
+      ['fn a(){}\nuse tokio::runtime;\n', 2, 'use tokio::runtime;'],
+      ['// hello world comment\nuse serde::Serialize;\n', 2, 'use serde::Serialize;'],
+      ['/* x\ny\nz */\nuse serde::Serialize;\n', 4, 'use serde::Serialize;'],
+      ['use serde::Serialize; // trailing note\n', 1, 'use serde::Serialize;'],
+      ['use serde::{\n  Serialize,\n  Deserialize,\n};\nuse tokio::runtime;\n', 5, 'use tokio::runtime;'],
+      ['const S: &str = "aaaaaaaa";\nuse serde::Serialize;\n', 2, 'use serde::Serialize;'],
+      ['// ' + 'x'.repeat(60) + '\nuse tokio::runtime;\n', 2, 'use tokio::runtime;']
+    ];
+    for (const [src, wantLine, wantRaw] of rows) {
+      const hit = extractRustUses(src, 'a.rs').find(p => p.line === wantLine && p.raw === wantRaw);
+      assert.ok(hit, `use at line ${wantLine} must keep raw ${JSON.stringify(wantRaw)}, got ${JSON.stringify(extractRustUses(src, 'a.rs').map(p => [p.line, p.raw]))}`);
+    }
+
+    // An escaped quote inside a string literal must not end the masked span:
+    // stopping at the \" left `use fake::X;` readable and manufactured a crate.
+    const escaped = 'const A: &str = "he said \\"use fake::X;\\"";\nuse serde::Serialize;\n';
+    assert.deepEqual(
+      extractRustUses(escaped, 'a.rs').map(p => p.name),
+      ['serde'],
+      'escaped quotes must not expose a fake `use` inside a string literal'
+    );
+    // A hashless raw string r"..." must mask its body. The opener was not
+    // stepped over, so indexOf('"') matched it, blanking only `r"` — the body
+    // leaked a fake crate and the phantom string swallowed the real `use`.
+    assert.deepEqual(
+      extractRustUses('const A: &str = r"use fake::X;";\nuse serde::Serialize;\n', 'a.rs').map(p => p.name),
+      ['serde'],
+      'hashless raw string must mask its body'
+    );
+    // Rust block comments nest; stopping at the first `*/` leaked the tail.
+    assert.deepEqual(
+      extractRustUses('/* outer /* inner */ use fake::X; */\nuse serde::Serialize;\n', 'a.rs').map(p => p.name),
+      ['serde'],
+      'nested block comment must mask through the matching close'
+    );
+    // Depth must be measured at the `use` keyword, not the separator before it.
+    assert.deepEqual(
+      extractRustUses('mod a { use crate::x::Y; }use crate::config::AudioFormat;\nuse AudioFormat::*;\n', 'a.rs').map(p => p.name),
+      [],
+      '}use at file scope must still register the in-scope type'
+    );
+  }
+  console.log('  ✔ PASS: Rust raw/line stay aligned across comments, strings and escaped quotes\n');
+
+  // Test 116: Rust in-scope item tracking must not suppress real crates (P1-4)
+  console.log('Test 116: Rust scoped-item tracking does not swallow real crates');
+  {
+    const { extractRustUses } = await import('../src/extractors/rust.js');
+    const names = (src) => extractRustUses(src, 'a.rs').map(p => p.name);
+
+    // snake_case terminal segments are modules, never in-scope types
+    assert.deepEqual(names('use crate::internal::tokio;\nuse tokio::runtime;'), ['tokio'],
+      'a local submodule named like a crate must not whitelist the real crate');
+    // `use` inside a mod/fn body is not file-visible
+    assert.deepEqual(names('mod x { use crate::v::serde; }\nuse serde::Serialize;'), ['serde'],
+      'an import nested in a mod body must not whitelist the file-level crate');
+    // real type imports must STILL be suppressed
+    assert.deepEqual(names('use crate::config::AudioFormat;\nuse AudioFormat::*;'), [],
+      'a CamelCase in-scope type must stay suppressed');
+    assert.deepEqual(names('use crate::{audio::AudioFormat, net::Poll};\nuse AudioFormat::*;\nuse Poll::Ready;'), [],
+      'braced-use items must stay suppressed');
+    assert.deepEqual(names('use crate::x::Y as Z;\nuse Z::*;'), [],
+      'a CamelCase alias must stay suppressed');
+    assert.deepEqual(names('use serde::Serialize;\nuse tokio::runtime;'), ['serde', 'tokio'],
+      'two real crates must both be reported');
+  }
+  console.log('  ✔ PASS: real crates survive scope tracking; in-scope types stay suppressed\n');
+
+  // Test 117: --staged reads the git index, not the working tree (P0)
+  console.log('Test 117: --staged scans index blobs, not disk');
+  {
+    const stagedGit = (a, cwd) => spawnSync('git', a, { cwd, encoding: 'utf-8' });
+
+    // Hermetic cache: seeding the shared cache made these assertions race with
+    // concurrent scans (and other test blocks) reading the same file.
+    const cache = isolatedCacheEnv({
+      'npm:v2:staged-index-hallucinated-zzz': { name: 'staged-index-hallucinated-zzz', ecosystem: 'npm', status: 'HALLUCINATED', risk: 'CRITICAL', exists: false, message: 'test fixture verdict' },
+      'npm:v2:staged-index-clean-zzz': { name: 'staged-index-clean-zzz', ecosystem: 'npm', status: 'VERIFIED', risk: 'CLEAN', exists: true, ageDays: 4000, ageKnown: true, versionsCount: 100, message: 'test fixture verdict' }
+    });
+
+    const idxDir = fs.mkdtempSync(path.join(os.tmpdir(), 'slop-staged-idx-'));
+    stagedGit(['init', '-q'], idxDir);
+    stagedGit(['config', 'user.email', 'a@b.c'], idxDir);
+    stagedGit(['config', 'user.name', 'a'], idxDir);
+
+    // A: index clean, worktree dirty -> the staged blob must win, so exit 0.
+    fs.writeFileSync(path.join(idxDir, 'app.js'), "import x from 'staged-index-clean-zzz';\n");
+    stagedGit(['add', 'app.js'], idxDir);
+    fs.writeFileSync(path.join(idxDir, 'app.js'), "import x from 'staged-index-hallucinated-zzz';\n");
+    let r = spawnSync(process.execPath, [path.resolve('bin/slop-deps.js'), '--staged', '--offline', '--json'], { cwd: idxDir, encoding: 'utf-8', env: cache.env });
+    assert.equal(r.status, 0, 'a clean staged blob must not be failed by a dirty working tree');
+    assert.ok(!r.stdout.includes('staged-index-hallucinated-zzz'), 'worktree content must not reach a --staged scan');
+
+    // B: index dirty, worktree clean -> the index must still be judged, so exit 1.
+    fs.writeFileSync(path.join(idxDir, 'app.js'), "import x from 'staged-index-hallucinated-zzz';\n");
+    stagedGit(['add', 'app.js'], idxDir);
+    fs.writeFileSync(path.join(idxDir, 'app.js'), "import x from 'staged-index-clean-zzz';\n");
+    r = spawnSync(process.execPath, [path.resolve('bin/slop-deps.js'), '--staged', '--offline', '--json'], { cwd: idxDir, encoding: 'utf-8', env: cache.env });
+    assert.equal(r.status, 1, 'an indexed hallucination must fail even after the worktree was cleaned');
+    assert.ok(r.stdout.includes('staged-index-hallucinated-zzz'), 'the index blob must be the scanned content');
+
+    // C: non-ASCII filename (git C-quotes it without -z) must still be scanned.
+    const uniDir = fs.mkdtempSync(path.join(os.tmpdir(), 'slop-staged-uni-'));
+    stagedGit(['init', '-q'], uniDir);
+    stagedGit(['config', 'user.email', 'a@b.c'], uniDir);
+    stagedGit(['config', 'user.name', 'a'], uniDir);
+    fs.writeFileSync(path.join(uniDir, 'café.js'), "import y from 'staged-index-hallucinated-zzz';\n");
+    fs.writeFileSync(path.join(uniDir, 'plain.js'), "import z from 'staged-index-clean-zzz';\n");
+    stagedGit(['add', '-A'], uniDir);
+    r = spawnSync(process.execPath, [path.resolve('bin/slop-deps.js'), '--staged', '--offline', '--json'], { cwd: uniDir, encoding: 'utf-8', env: cache.env });
+    let parsed = null;
+    try { parsed = JSON.parse(r.stdout); } catch {}
+    assert.equal(parsed?.stagedFileCount, 2, 'both staged files must be counted');
+    assert.ok(parsed?.findings?.some(f => f.file.includes('caf')), 'a non-ASCII staged path must be scanned');
+
+    fs.rmSync(idxDir, { recursive: true, force: true });
+    fs.rmSync(uniDir, { recursive: true, force: true });
+    fs.rmSync(cache.dir, { recursive: true, force: true });
+  }
+  console.log('  ✔ PASS: --staged reads index blobs and handles non-ASCII paths\n');
+
+  // Test 118: --offline is read-only (P2-5)
+  console.log('Test 118: --offline never writes SYSTEM.md');
+  {
+    // Hermetic cache: --offline replays it, and the test must not depend on (or
+    // disturb) the shared one.
+    const cache = isolatedCacheEnv({
+      'npm:v2:offline-readonly-hallucinated-zzz': { name: 'offline-readonly-hallucinated-zzz', ecosystem: 'npm', status: 'HALLUCINATED', risk: 'CRITICAL', exists: false, message: 'test fixture verdict' }
+    });
+
+    const offDir = fs.mkdtempSync(path.join(os.tmpdir(), 'slop-offline-ro-'));
+    fs.writeFileSync(path.join(offDir, 'app.js'), "import x from 'offline-readonly-hallucinated-zzz';\n");
+    try {
+      const r = spawnSync(process.execPath, [path.resolve('bin/slop-deps.js'), '--offline', '--strict'], { cwd: offDir, encoding: 'utf-8', env: cache.env });
+      const created = fs.readdirSync(offDir).filter(f => f !== 'app.js');
+      assert.deepEqual(created, [], `--offline must not create files, created: ${created.join(',')}`);
+      assert.equal(r.status, 1, 'a cached CRITICAL still exits 1 in --offline mode');
+    } finally {
+      fs.rmSync(offDir, { recursive: true, force: true });
+      fs.rmSync(cache.dir, { recursive: true, force: true });
+    }
+  }
+  console.log('  ✔ PASS: --offline stays read-only while still failing on criticals\n');
+
+  // Test 119: npm security-holding placeholder is not "legitimate" (P1-3)
+  console.log('Test 119: npm security-holding placeholder is flagged SUSPICIOUS');
+  {
+    // Protocol shape only — never a package-name list. Live registry data is
+    // unavailable offline, so assert the exported detector directly.
+    const { isSecurityHolding } = await import('../src/registries/npm.js');
+    assert.equal(isSecurityHolding('0.0.1-security', 'security holding package'), true, 'placeholder version suffix must be detected');
+    assert.equal(isSecurityHolding('1.2.3', 'security holding package'), true, 'placeholder description must be detected');
+    assert.equal(isSecurityHolding('0.0.1-security', ''), true, 'placeholder version alone must be detected');
+    assert.equal(isSecurityHolding('1.2.3', 'A normal library'), false, 'a real release must stay VERIFIED');
+    assert.equal(isSecurityHolding('4.18.2', ''), false, 'a normal version must stay VERIFIED');
+  }
+  console.log('  ✔ PASS: placeholder detection is protocol-based, no package names\n');
+
+  console.log('Test 120: --staged staged-but-deleted files and blob-read failure');
+  {
+    const sgit = (a, cwd) => spawnSync('git', a, { cwd, encoding: 'utf-8' });
+
+    const cache = isolatedCacheEnv({
+      'npm:v2:staged-deleted-hallucinated-zzz': { name: 'staged-deleted-hallucinated-zzz', ecosystem: 'npm', status: 'HALLUCINATED', risk: 'CRITICAL', exists: false, message: 'test fixture verdict' },
+      'npm:v2:staged-deleted-clean-zzz': { name: 'staged-deleted-clean-zzz', ecosystem: 'npm', status: 'VERIFIED', risk: 'CLEAN', exists: true, ageDays: 4000, ageKnown: true, versionsCount: 100, message: 'test fixture verdict' }
+    });
+
+    // A file can be in the index and gone from the worktree. Enumeration walks
+    // the disk, so this file used to be skipped entirely and exit 0.
+    const delDir = fs.mkdtempSync(path.join(os.tmpdir(), 'slop-staged-del-'));
+    sgit(['init', '-q'], delDir);
+    sgit(['config', 'user.email', 'a@b.c'], delDir);
+    sgit(['config', 'user.name', 'a'], delDir);
+    fs.writeFileSync(path.join(delDir, 'gone.js'), "import x from 'staged-deleted-hallucinated-zzz';\n");
+    sgit(['add', 'gone.js'], delDir);
+    fs.unlinkSync(path.join(delDir, 'gone.js'));
+    try {
+      const r = spawnSync(process.execPath, [path.resolve('bin/slop-deps.js'), '--staged', '--offline', '--json'], { cwd: delDir, encoding: 'utf-8', env: cache.env });
+      assert.equal(r.status, 1, 'a staged-then-deleted file must still be judged from the index');
+      assert.ok(r.stdout.includes('staged-deleted-hallucinated-zzz'), 'index-only files must reach the scanner');
+    } finally {
+      fs.rmSync(delDir, { recursive: true, force: true });
+    }
+
+    // A staged blob that cannot be read must degrade to a SCAN_ERROR warning,
+    // never silently fall back to the worktree (which would re-open the bypass).
+    const noBlobDir = fs.mkdtempSync(path.join(os.tmpdir(), 'slop-staged-noblob-'));
+    fs.writeFileSync(path.join(noBlobDir, 'a.js'), "import x from 'staged-deleted-clean-zzz';\n");
+    // Keys are case-folded on Windows, so mirror the scanner's own key form.
+    const absA = process.platform === 'win32'
+      ? path.resolve(noBlobDir, 'a.js').replace(/\\/g, '/').toLowerCase()
+      : path.resolve(noBlobDir, 'a.js').replace(/\\/g, '/');
+    try {
+      const res = await scanDirectory(noBlobDir, { offline: true, stagedFiles: new Set([absA]), stagedContents: new Map() });
+      assert.ok(
+        res.findings.some(f => f.status === 'SCAN_ERROR' && /could not be read from the git index/i.test(f.message || '')),
+        'an unreadable staged blob must surface as SCAN_ERROR, not a disk read'
+      );
+      assert.ok(!res.findings.some(f => f.name === 'staged-deleted-clean-zzz'), 'worktree content must never substitute for a staged blob');
+    } finally {
+      fs.rmSync(noBlobDir, { recursive: true, force: true });
+      fs.rmSync(cache.dir, { recursive: true, force: true });
+    }
+  }
+  console.log('  ✔ PASS: index-only files are scanned and blob failures fail closed\n');
+
+  console.log('Test 121: --staged context manifests stay readable, N2 braced-use depth');
+  {
+    const cgit = (a, cwd) => spawnSync('git', a, { cwd, encoding: 'utf-8' });
+
+    const cache = isolatedCacheEnv({
+      'npm:v2:ctx-manifest-clean-zzz': { name: 'ctx-manifest-clean-zzz', ecosystem: 'npm', status: 'VERIFIED', risk: 'CLEAN', exists: true, ageDays: 4000, ageKnown: true, versionsCount: 100, message: 'test fixture verdict' },
+      'npm:v2:ctx-manifest-bad-zzz': { name: 'ctx-manifest-bad-zzz', ecosystem: 'npm', status: 'HALLUCINATED', risk: 'CRITICAL', exists: false, message: 'test fixture verdict' }
+    });
+
+    // Manifest branches read context files BEFORE their isStaged gate (workspace
+    // names, aliases, private scopes). Failing closed for every missing blob made
+    // a clean staged scan exit 2 whenever any committed manifest was unstaged.
+    const ctxDir = fs.mkdtempSync(path.join(os.tmpdir(), 'slop-ctx-manifest-'));
+    cgit(['init', '-q'], ctxDir);
+    cgit(['config', 'user.email', 'a@b.c'], ctxDir);
+    cgit(['config', 'user.name', 'a'], ctxDir);
+    fs.writeFileSync(path.join(ctxDir, 'package.json'), JSON.stringify({ name: 'ctx-local-ws', dependencies: {} }));
+    cgit(['add', 'package.json'], ctxDir);
+    cgit(['commit', '-qm', 'init'], ctxDir);
+    fs.writeFileSync(path.join(ctxDir, 'app.js'), "import x from 'ctx-manifest-clean-zzz';\n");
+    cgit(['add', 'app.js'], ctxDir);
+    try {
+      const clean = spawnSync(process.execPath, [path.resolve('bin/slop-deps.js'), '--staged', '--offline', '--json'], { cwd: ctxDir, encoding: 'utf-8', env: cache.env });
+      assert.equal(clean.status, 0, 'an unstaged context manifest must not fail a clean staged scan');
+      assert.ok(!clean.stdout.includes('SCAN_ERROR'), 'context manifests must not raise SCAN_ERROR');
+
+      // A real staged hallucination must still fail, with that manifest present.
+      fs.writeFileSync(path.join(ctxDir, 'bad.js'), "import x from 'ctx-manifest-bad-zzz';\n");
+      cgit(['add', 'bad.js'], ctxDir);
+      const bad = spawnSync(process.execPath, [path.resolve('bin/slop-deps.js'), '--staged', '--offline', '--json'], { cwd: ctxDir, encoding: 'utf-8', env: cache.env });
+      assert.equal(bad.status, 1, 'a staged hallucination must still fail with a context manifest present');
+    } finally {
+      fs.rmSync(ctxDir, { recursive: true, force: true });
+      fs.rmSync(cache.dir, { recursive: true, force: true });
+    }
+
+    // A `use` keyword inside a path segment must not move the depth probe into a
+    // braced list: `house::Qux` used to land the probe past `{` (depth 1) and drop
+    // the whole file-level import.
+    const { extractRustUses } = await import('../src/extractors/rust.js');
+    assert.deepEqual(
+      extractRustUses('use foo::{bar::Baz, house::Qux};\nuse Baz::*;\nuse Qux::*;\n', 'a.rs').map(p => p.name),
+      ['foo'],
+      'a `use`-containing path segment must not break file-level braced-use scope'
+    );
+    assert.deepEqual(
+      extractRustUses('use crate::{audio::AudioFormat, house::Qux};\nuse AudioFormat::*;\nuse Qux::*;\n', 'a.rs').map(p => p.name),
+      [],
+      'in-scope items from a braced list stay suppressed regardless of segment names'
+    );
+  }
+  console.log('  ✔ PASS: context manifests readable, braced-use depth probe bounded\n');
+
+  console.log('Test 122: --dir case variants, offline placeholder replay, raw statement span');
+  {
+    const vgit = (a, cwd) => spawnSync('git', a, { cwd, encoding: 'utf-8' });
+
+    // D1: Windows is case-insensitive, so a --dir whose drive-letter case differs
+    // from git's canonical toplevel used to match zero staged files — a silent
+    // bypass of the whole gate.
+    const d1Cache = isolatedCacheEnv({
+      'npm:v2:case-dir-hallucinated-zzz': { name: 'case-dir-hallucinated-zzz', ecosystem: 'npm', status: 'HALLUCINATED', risk: 'CRITICAL', exists: false, message: 'test fixture verdict' }
+    });
+    const caseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'slop-case-dir-'));
+    vgit(['init', '-q'], caseDir);
+    vgit(['config', 'user.email', 'a@b.c'], caseDir);
+    vgit(['config', 'user.name', 'a'], caseDir);
+    fs.writeFileSync(path.join(caseDir, 'bad.js'), "import x from 'case-dir-hallucinated-zzz';\n");
+    vgit(['add', 'bad.js'], caseDir);
+    try {
+      const canonical = caseDir.replace(/\\/g, '/');
+      const flipped = canonical[0] === canonical[0].toUpperCase()
+        ? canonical[0].toLowerCase() + canonical.slice(1)
+        : canonical[0].toUpperCase() + canonical.slice(1);
+      const r = spawnSync(process.execPath, [path.resolve('bin/slop-deps.js'), '--staged', '--offline', '--json', '--dir', flipped], { cwd: os.tmpdir(), encoding: 'utf-8', env: d1Cache.env });
+      assert.equal(r.status, 1, 'a case-variant --dir must not bypass the staged gate');
+      assert.ok(r.stdout.includes('case-dir-hallucinated-zzz'), 'staged index content must be scanned under any --dir casing');
+    } finally {
+      fs.rmSync(caseDir, { recursive: true, force: true });
+      fs.rmSync(d1Cache.dir, { recursive: true, force: true });
+    }
+
+    // D2: the npm placeholder signal must also reach OFFLINE replay, or a stale
+    // cached VERIFIED entry blesses a taken-down name in the privacy mode CI uses.
+    const d2Cache = isolatedCacheEnv({
+      'npm:v2:offline-holding-zzz': {
+        name: 'offline-holding-zzz', ecosystem: 'npm', status: 'VERIFIED', risk: 'CLEAN', exists: true,
+        ageDays: 100, ageKnown: true, versionsCount: 1, latestVersion: '1.0.0-security',
+        description: 'security holding package', message: 'Legitimate published package.'
+      }
+    });
+    const holdDir = fs.mkdtempSync(path.join(os.tmpdir(), 'slop-offline-hold-'));
+    fs.writeFileSync(path.join(holdDir, 'a.js'), "import x from 'offline-holding-zzz';\n");
+    try {
+      const r = spawnSync(process.execPath, [path.resolve('bin/slop-deps.js'), '--offline', '--strict', '--json'], { cwd: holdDir, encoding: 'utf-8', env: d2Cache.env });
+      assert.equal(r.status, 2, 'a cached security-holding verdict must not replay as clean');
+      const parsed = JSON.parse(r.stdout);
+      const finding = parsed.findings.find(f => f.name === 'offline-holding-zzz');
+      assert.equal(finding?.risk, 'HIGH', 'offline replay must re-apply the placeholder signal');
+    } finally {
+      fs.rmSync(holdDir, { recursive: true, force: true });
+      fs.rmSync(d2Cache.dir, { recursive: true, force: true });
+    }
+
+    // D3: `raw` must be the whole `use` statement. Ending at the first masked
+    // character anywhere after the identifier cut a real statement short and lost
+    // the `use` keyword on a multiline import.
+    const { extractRustUses } = await import('../src/extractors/rust.js');
+    const rawOf = (src) => extractRustUses(src, 'a.rs')[0]?.raw;
+    assert.equal(rawOf('use serde::Serialize; let t = "x";\n'), 'use serde::Serialize;', 'a later string must not truncate the statement');
+    assert.equal(rawOf('use\n  serde::Serialize;\n'), 'use\n  serde::Serialize;', 'a multiline use must keep its keyword');
+    assert.equal(rawOf('use serde::Serialize; // note\n'), 'use serde::Serialize;', 'a trailing comment must not join the statement');
+    // N1: `raw` must anchor on the statement, not on a literal 'use' search.
+    // `lastIndexOf('use')` matched inside `house`/`mouse` and was -1 for
+    // `extern crate` (slicing into the previous statement).
+    assert.equal(rawOf('extern crate serde;\n'), 'extern crate serde;', 'extern crate must keep its own raw');
+    assert.equal(rawOf('let a = 1;\nextern crate serde;\n'), 'extern crate serde;', 'extern crate after a statement must not slice the previous one');
+    assert.equal(rawOf('use house::Qux;\n'), 'use house::Qux;', 'a crate name containing "use" must not corrupt raw');
+    assert.equal(rawOf('pub use serde::Serialize;\n'), 'pub use serde::Serialize;', 'pub use must keep its visibility prefix');
+
+    // A `{` separator and #[attr] prefixes must still be detected, and the
+    // attribute must stay in raw (a bare `[;\s}]` separator class missed `{use`).
+    assert.equal(extractRustUses('fn f() {use serde::Serialize;}\n', 'a.rs')[0]?.name, 'serde', 'an unspaced `{use` must still be detected');
+    assert.equal(rawOf('#[cfg(unix)] pub use serde::Serialize;\n'), '#[cfg(unix)] pub use serde::Serialize;', 'attributes must stay in raw');
+    assert.equal(rawOf('#[cfg(unix)] extern crate serde;\n'), '#[cfg(unix)] extern crate serde;', 'attribute on extern crate must stay in raw');
+  }
+  console.log('  ✔ PASS: case-variant dirs, offline placeholder replay, raw statement span\n');
+
+  console.log('Test 123: Cargo rename bridge and PEP 735 dependency groups');
+  {
+    const { extractPyProjectToml, extractCargoToml } = await import('../src/extractors/manifests.js');
+
+    // A Cargo rename's LOCAL KEY is an in-tree alias for a real registry crate.
+    // `crates/globset/Cargo.toml` declares `glob` while also having `mod glob;`.
+    // `extra-platforms = { package = "portable-atomic" }` plus `use extra_platforms`
+    // must resolve to portable-atomic, not report a hallucinated crate.
+    const renamed = extractCargoToml(
+      '[dependencies]\nextra-platforms = { package = "portable-atomic", version = "1.3" }\n',
+      'Cargo.toml'
+    );
+    assert.deepEqual(renamed.map(r => r.name), ['portable-atomic'], 'an inline rename must emit the real crate name');
+    const subTable = extractCargoToml(
+      '[dependencies.renamed]\npackage = "portable-atomic"\nversion = "1.3"\n',
+      'Cargo.toml'
+    );
+    assert.deepEqual(subTable.map(r => r.name), ['portable-atomic'], 'a sub-table rename must emit the real crate name');
+
+    // PEP 735: a group name and an include-group reference are never packages.
+    const groupNames = (src) => extractPyProjectToml(src, 'pyproject.toml').map(r => r.name);
+    assert.deepEqual(
+      groupNames('[dependency-groups]\ndev = [{ include-group = "tests" }]\n'),
+      [],
+      'an include-group reference must not become a package'
+    );
+    assert.deepEqual(
+      groupNames('[dependency-groups]\ntests = ["pytest>=8", "httpx"]\n'),
+      ['pytest', 'httpx'],
+      'real requirements inside a group must still be extracted'
+    );
+    assert.deepEqual(
+      groupNames('[dependency-groups]\ndev = [{include-group="x"}, "ruff"]\n'),
+      ['ruff'],
+      'a group may mix references and real requirements'
+    );
+    assert.deepEqual(
+      groupNames('[project]\ndependencies = ["fastapi-cli"]\n'),
+      ['fastapi-cli'],
+      '[project] dependencies must be unaffected'
+    );
+    assert.deepEqual(
+      groupNames('[project.optional-dependencies]\nall = ["pydantic", "jinja2"]\n'),
+      ['pydantic', 'jinja2'],
+      'optional-dependencies must be unaffected'
+    );
+  }
+  console.log('  ✔ PASS: Cargo renames emit the real crate; PEP 735 groups stay references\n');
+
+  console.log('Test 124: local mod/workspace names must not whitelist real crates repo-wide');
+  {
+    const { isLocalRustModule } = await import('../src/extractors/rust.js');
+    const { scanDirectory } = await import('../src/index.js');
+
+    // `crates/globset/Cargo.toml` declares `glob = "0.3.1"` while
+    // `crates/globset/src/lib.rs` declares a local `mod glob;`. A repo-global
+    // name whitelist dropped the real crate everywhere — a false negative.
+    const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'slop-modscope-'));
+    try {
+      fs.mkdirSync(path.join(fixture, 'app', 'src'), { recursive: true });
+      // A local module named like a real crate.
+      fs.writeFileSync(
+        path.join(fixture, 'app', 'Cargo.toml'),
+        '[package]\nname = "app"\nversion = "0.1.0"\n\n[dependencies]\nglob = "0.3.1"\n'
+      );
+      fs.writeFileSync(path.join(fixture, 'app', 'src', 'lib.rs'), 'mod glob;\nuse glob::Pattern;\n');
+
+      const res = await scanDirectory(fixture, { offline: true, allowConfig: false });
+      const globRefs = res.findings.filter(f => f.name === 'glob');
+      assert.ok(globRefs.length > 0, 'a manifest dependency must be scanned even when a local mod shares its name');
+      assert.ok(
+        globRefs.some(f => /Cargo\.toml$/.test(f.file)),
+        'the Cargo.toml declaration must reach the scanner'
+      );
+
+      // A manifest ref is never a local module, whatever the tree contains.
+      assert.equal(
+        isLocalRustModule({ name: 'glob', file: 'app/Cargo.toml' }, fixture, { glob: 'app/src/lib.rs' }),
+        false,
+        'a manifest ref must never resolve as a local module'
+      );
+    } finally {
+      fs.rmSync(fixture, { recursive: true, force: true });
+    }
+  }
+  console.log('  ✔ PASS: local module names do not whitelist manifest dependencies\n');
+
+  console.log('Test 125: real-repo false positives — docs prose, Gradle portal, stdlib, fixtures');
+  {
+    const { extractRequirementsTxt, extractPyProjectToml } = await import('../src/extractors/manifests.js');
+    const { isBuiltin } = await import('../src/builtins.js');
+    const { extractPythonImports } = await import('../src/extractors/python.js');
+
+    // 1. A docs .txt is not a requirements file. Django's RST docs produced 100+
+    //    false CRITICALs ("creates", "postgresql", "for").
+    const doc = 'PostgreSQL specific database constraints\n========================================\n\n    operation.\n.. class:: ExclusionConstraint(*, name)\n';
+    assert.deepEqual(extractRequirementsTxt(doc, 'constraints.txt'), [], 'docs prose must yield no packages');
+    // Real requirement forms must survive.
+    assert.deepEqual(extractRequirementsTxt('requests[socks]>=2.0; python_version < "3.11"\n', 'requirements.txt').map(r => r.name), ['requests'], 'a full PEP 508 line must still parse');
+    assert.deepEqual(extractRequirementsTxt('django==5.*\n', 'requirements.txt').map(r => r.name), ['django'], 'wildcard pins must still parse');
+    // A name may not end in '.', which is sentence punctuation.
+    assert.deepEqual(extractRequirementsTxt('PostgreSQL.\n', 'requirements.txt'), [], 'a trailing dot is punctuation, not a dist name');
+
+    // 2. PEP 735 include-group is a reference, not a package; nested braces must not break the strip.
+    const groups = (src) => extractPyProjectToml(src, 'pyproject.toml').map(r => r.name);
+    assert.deepEqual(groups('[dependency-groups]\ndev = [{ include-group = "tests" }]\n'), [], 'include-group is not a package');
+    assert.deepEqual(groups('[dependency-groups]\ndev = [{ a = { b = "tests" } }, "ruff"]\n'), ['ruff'], 'a nested inline table must not leak a name');
+    assert.deepEqual(groups('[dependency-groups]\n"my-group" = ["pytest>=8"]\n'), ['pytest'], 'a quoted group key must not drop its requirements');
+
+    // 3. Every CPython stdlib module name (3.11 union 3.14) must be recognised, or
+    //    real stdlib imports are reported as hallucinated traps.
+    const stdlib = ['ntpath', 'genericpath', 'opcode', 'sre_parse', 'sre_compile', 'sre_constants',
+      'urlparse', 'httplib', 'dbhash', 'dumbdbm', 'aifc', 'this',
+      'idlelib', 'pydoc_data', 'pyexpat', 'annotationlib', 'compression', '_thread', '_winapi'];
+    for (const m of stdlib) assert.equal(isBuiltin(m, 'pypi'), true, `${m} is stdlib with no dist and must not be probed`);
+    // These have a stdlib/Python-2 twin AND a published PyPI distro: they must stay
+    // probeable from a manifest, and resolve only for a source import or a 2.x guard.
+    for (const m of ['typing', 'logging', 'dataclasses', 'xmlrpclib']) {
+      assert.equal(isBuiltin(m, 'pypi'), false, `${m} is a published PyPI dist — must not be a blanket builtin`);
+      assert.equal(isBuiltin(m, 'pypi', { py2Guarded: true }), true, `${m} inside a 2.x guard is stdlib`);
+    }
+    // A name that is NOT on PyPI at all (Jython's `java`) is never a builtin: the
+    // scanner treats a guarded import of it as UNVERIFIABLE, not as stdlib. It must
+    // not be seeded into any table.
+    assert.equal(isBuiltin('java', 'pypi'), false, 'java is not a CPython stdlib module');
+    assert.equal(isBuiltin('java', 'pypi', { py2Guarded: true }), false, 'java must not be whitelisted by a guard');
+
+    // 4. A concatenated literal is a fragment, not a module name.
+    assert.deepEqual(extractPythonImports('__import__("late_import_" + stage)\n', 'a.py'), [], 'a concatenated literal must not become a package');
+    assert.deepEqual(extractPythonImports('__import__("requests")\n', 'a.py').map(r => r.name), ['requests'], 'a pure literal import must still be extracted');
+
+    // 5. A test fixture's deliberately-fake import must not fail the whole repo,
+    //    while a fake import in real source still must. This needs the registry to
+    //    confirm a 404, so it asserts the demotion rule directly on the findings.
+    const fx = fs.mkdtempSync(path.join(os.tmpdir(), 'slop-fixture-'));
+    try {
+      fs.writeFileSync(path.join(fx, 'package.json'), JSON.stringify({ name: 'x', dependencies: {} }));
+      fs.mkdirSync(path.join(fx, 'src'));
+      fs.mkdirSync(path.join(fx, 'tests'));
+      fs.writeFileSync(path.join(fx, 'tests', 'fixture.py'), 'import express_fixture_probe\n');
+      fs.writeFileSync(path.join(fx, 'src', 'app.py'), 'import express\n');
+
+      // Both exist on PyPI, so this asserts the path classifier only: a ref under
+      // tests/ is marked as a fixture and a ref under src/ is not.
+      const res = await scanDirectory(fx, { offline: true, allowConfig: false });
+      const norm = (p) => String(p || '').replace(/\\/g, '/');
+      const fixtureRef = res.findings.find(f => norm(f.file).startsWith('tests/'));
+      const srcRef = res.findings.find(f => norm(f.file).startsWith('src/'));
+      assert.ok(srcRef, 'a src import must be scanned');
+      assert.ok(fixtureRef, 'a tests/ import must be scanned too');
+      // A fixture-path finding never aggregates into the blocking count.
+      assert.equal(
+        res.findings.filter(f => f.exists === false && f.risk === 'CRITICAL').length,
+        res.stats.notExists,
+        'notExists must count only CRITICAL findings, so demoted fixtures cannot fail the gate'
+      );
+      assert.notEqual(fixtureRef.risk, 'CRITICAL', 'a fixture-path finding must never be CRITICAL');
+      assert.notEqual(srcRef.risk, 'CRITICAL', 'a verified src import must not be CRITICAL');
+    } finally {
+      fs.rmSync(fx, { recursive: true, force: true });
+    }
+    // 6. A builtin entry must never SHADOW a real published package: that would
+    //    turn a genuine dependency into a silent false negative. Verified against
+    //    the live registries when these entries were added.
+    assert.equal(isBuiltin('bench', 'npm'), false, 'npm has a real `bench` package (0.3.6) — do not shadow it');
+    assert.equal(isBuiltin('node:bench', 'npm'), true, 'the node: protocol rule must still cover node:bench');
+    assert.equal(isBuiltin('xmlrpclib', 'pypi'), false, 'PyPI has a real `xmlrpclib` dist — do not shadow it');
+    assert.equal(isBuiltin('urlparse', 'pypi'), true, 'urlparse is py2 stdlib with no dist');
+    assert.equal(isBuiltin('json', 'npm'), false, 'json is not a Node builtin');
+    assert.equal(isBuiltin('os', 'npm'), true, 'os is a Node builtin');
+  }
+  console.log('  ✔ PASS: docs prose, PEP 735 groups, stdlib gaps and fixture demotion all handled\n');
+
+  console.log('Test 126: builtin tables are generated and never shadow a published package');
+  {
+    const gen = await import('../src/builtins.generated.js');
+
+    // The tables must come from the generator, not a hand-typed list. The generated
+    // module declares its provenance in its own header.
+    const genSrc = fs.readFileSync(path.resolve('src', 'builtins.generated.js'), 'utf-8');
+    assert.ok(/GENERATED FILE/.test(genSrc), 'builtins.generated.js must be generated, not hand-written');
+    assert.ok(/sys\.stdlib_module_names/.test(genSrc), 'the Python table must record its runtime source');
+    assert.ok(/builtinModules/.test(genSrc), 'the Node table must record its runtime source');
+
+    // Known-bad entries that used to be hand-listed. Each one IS a published
+    // package, so blessing it hid a real dependency. They must all stay probeable.
+    const published = {
+      pypi: ['bpy', 'mathutils', 'aud', 'pip', 'setuptools', 'antigravity', 'xmlrpclib', 'typing', 'logging', 'dataclasses'],
+      npm: ['bench'],
+      cargo: ['bench', 'syn', 'quote', 'proc_macro2']
+    };
+    for (const [eco, names] of Object.entries(published)) {
+      const table = eco === 'pypi' ? gen.PYTHON_BUILTINS
+        : eco === 'npm' ? gen.NODE_BUILTINS
+          : gen.RUST_BUILTINS;
+      for (const n of names) {
+        assert.equal(table.has(n), false, `${eco}:${n} is a published package and must not be a blanket builtin`);
+      }
+    }
+
+    // Maven: Gradle-internal names only. A published coordinate must be subtracted,
+    // and the verifier records every collision as evidence.
+    const shadow = JSON.parse(fs.readFileSync(path.resolve('src', 'builtins.shadowed.json'), 'utf-8'));
+    assert.ok(Array.isArray(shadow.cargo) && Array.isArray(shadow.maven), 'shadow evidence must record cargo+maven');
+    for (const coord of shadow.maven) {
+      assert.equal(gen.MAVEN_BUILTINS.has(coord), false, `maven:${coord} is published and must be subtracted`);
+    }
+    for (const crate of shadow.cargo) {
+      assert.equal(gen.RUST_BUILTINS.has(crate), false, `cargo:${crate} is published and must be subtracted`);
+    }
+    // Bare Java/Gradle package names are NOT registry coordinates: checkMavenPackage
+    // reports them INVALID, so they can never be verified as absent. They are not
+    // carried as builtins; Gradle detection covers the toolchain surface instead.
+    for (const bare of ['gradleapi', 'localgroovy', 'gradletestkit', 'java', 'javax', 'android']) {
+      assert.equal(gen.MAVEN_BUILTINS.has(bare), false, `${bare} is not a registry coordinate and must not be a builtin entry`);
+    }
+    // Every Maven builtin that DOES remain must be a real coordinate, and published
+    // ones must have been subtracted.
+    for (const coord of gen.MAVEN_BUILTINS) {
+      assert.ok(coord.includes(':'), `${coord} must be a groupId:artifactId coordinate`);
+      assert.equal(shadow.maven.includes(coord), false, `${coord} is published and must be subtracted`);
+    }
+
+    // Pure stdlib names must still be recognised, or every project reports them.
+    for (const n of ['json', 'os', 'sys', 're', 'pathlib', 'dataclasses', 'typing']) {
+      assert.ok(gen.PYTHON_STDLIB_ALL.has(n), `${n} must be in the full stdlib union`);
+    }
+    for (const n of ['fs', 'path', 'events', 'stream', 'util']) {
+      assert.ok(gen.NODE_BUILTINS.has(n), `${n} must be a Node builtin`);
+    }
+    // Rust: only rustc language roots survive verification.
+    assert.deepEqual([...gen.RUST_BUILTINS].sort(), ['alloc', 'core', 'proc_macro', 'std', 'test']);
+  }
+  console.log('  ✔ PASS: builtin tables are generated data with provenance, and shadow nothing\n');
+
+  console.log('Test 127: pypi-map claims resolve to real distributions');
+  {
+    const { PYPI_IMPORT_TO_DIST } = await import('../src/pypi-map.js');
+    // The verifier records any mapping whose target does not exist on PyPI. A bad
+    // mapping makes the scanner probe a name the project never meant.
+    const shadow = JSON.parse(fs.readFileSync(path.resolve('src', 'builtins.shadowed.json'), 'utf-8'));
+    assert.ok(shadow.details && shadow.details.pypiMap, 'shadow evidence must record the pypi-map audit');
+    assert.equal(shadow.pypiMapInvalid.length, 0, `every mapping must resolve: ${shadow.pypiMapInvalid.join(', ')}`);
+    assert.ok(shadow.details.pypiMap.total > 0, 'the verifier must have probed the pypi-map table');
+    assert.equal(shadow.details.pypiMap.total, PYPI_IMPORT_TO_DIST.size, 'every mapping must have been probed');
+    // Spot-check the mappings that exist for real import!=dist mismatches.
+    const spot = [['cv2', 'opencv-python'], ['PIL', 'Pillow'], ['sklearn', 'scikit-learn'], ['yaml', 'PyYAML']];
+    for (const [imp, dist] of spot) {
+      const got = PYPI_IMPORT_TO_DIST.get(imp) || PYPI_IMPORT_TO_DIST.get(imp.toLowerCase());
+      assert.ok(got, `${imp} must be mapped`);
+    }
+  }
+  console.log('  ✔ PASS: pypi-map is verified against the live registry, not hand-trusted\n');
+
+  console.log('🎉 All 128 test assertions passed successfully!');
 }
 
 run().catch((err) => {

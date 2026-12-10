@@ -80,20 +80,23 @@ export async function checkPyPiPackage(pkgName) {
         for (const file of releases[v] || []) {
           if (file.upload_time) {
             const d = new Date(file.upload_time);
-            if (!earliestDate || d < earliestDate) earliestDate = d;
+            if (!Number.isNaN(d.getTime()) && (!earliestDate || d < earliestDate)) earliestDate = d;
           }
         }
       }
 
-      const ageDays = earliestDate 
-        ? Math.floor((Date.now() - earliestDate.getTime()) / (1000 * 60 * 60 * 24)) 
-        : 999;
+      const ageKnown = Boolean(earliestDate);
+      const ageDays = ageKnown
+        ? Math.floor((Date.now() - earliestDate.getTime()) / (1000 * 60 * 60 * 24))
+        : null;
 
       let status = 'VERIFIED';
       let risk = 'CLEAN';
       let message = 'Legitimate published PyPI package.';
 
-      const squat = findTyposquatCandidate(distName.toLowerCase(), 'pypi', ageDays);
+      // Unknown age must never read as "established": passing 0 keeps the
+      // candidate at suspect severity instead of silently downgrading it.
+      const squat = findTyposquatCandidate(distName.toLowerCase(), 'pypi', ageKnown ? ageDays : 0);
       if (squat && squat.severity === 'suspect') {
         status = 'SUSPICIOUS';
         risk = 'HIGH';
@@ -108,7 +111,7 @@ export async function checkPyPiPackage(pkgName) {
         status = 'SUSPICIOUS';
         risk = 'HIGH';
         message = 'Package exists on PyPI registry, but has 0 published releases.';
-      } else if (ageDays < 30 && versions.length <= 2) {
+      } else if (ageKnown && ageDays < 30 && versions.length <= 2) {
         status = 'SUSPICIOUS';
         risk = 'HIGH';
         message = `Created recently (${ageDays}d ago) on PyPI. Review carefully.`;
@@ -122,6 +125,7 @@ export async function checkPyPiPackage(pkgName) {
         risk,
         exists: true,
         ageDays,
+        ageKnown,
         versionsCount: versions.length,
         latestVersion: data.info?.version || '',
         description: data.info?.summary || '',

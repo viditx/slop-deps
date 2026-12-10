@@ -8,10 +8,15 @@ import os from 'os';
 import path from 'path';
 import { promises as fs } from 'fs';
 
-const CACHE_DIR = process.env.XDG_CACHE_HOME
-  || process.env.LOCALAPPDATA
-  || path.join(os.homedir(), '.cache');
-const CACHE_FILE = path.join(CACHE_DIR, 'slop-deps', 'cache.json');
+// Resolved lazily: the test suite redirects SLOP_DEPS_CACHE_DIR at runtime so a
+// parallel `npm test` cannot read or wipe the developer's real cache.
+function cacheFile() {
+  const dir = process.env.SLOP_DEPS_CACHE_DIR
+    || (process.env.XDG_CACHE_HOME
+      || process.env.LOCALAPPDATA
+      || path.join(os.homedir(), '.cache'));
+  return path.join(dir, 'slop-deps', 'cache.json');
+}
 const TTL = {
   EXISTS_MS: 24 * 60 * 60 * 1000,
   HALLUCINATED_MS: 6 * 60 * 60 * 1000
@@ -31,9 +36,10 @@ async function load() {
   if (loader) return loader;
   loader = (async () => {
     try {
-      const stat = await fs.lstat(CACHE_FILE);
+      const file = cacheFile();
+      const stat = await fs.lstat(file);
       if (stat.isSymbolicLink()) throw new Error('cache path is a symbolic link');
-      const raw = await fs.readFile(CACHE_FILE, 'utf-8');
+      const raw = await fs.readFile(file, 'utf-8');
       const parsed = JSON.parse(raw);
       store = Object.create(null);
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
@@ -75,21 +81,22 @@ export async function cacheFlush() {
   if (!dirty || !store) return;
   dirty = false;
   try {
-    await fs.mkdir(path.dirname(CACHE_FILE), { recursive: true });
+    const file = cacheFile();
+    await fs.mkdir(path.dirname(file), { recursive: true });
     try {
-      const stat = await fs.lstat(CACHE_FILE);
+      const stat = await fs.lstat(file);
       if (stat.isSymbolicLink()) throw new Error('cache path is a symbolic link');
     } catch (err) {
       if (err.code !== 'ENOENT') throw err;
     }
     // Atomic write (temp + rename): a crashed process must never leave a
     // truncated cache.json behind — the next load() would start from zero.
-    const tmpFile = `${CACHE_FILE}.tmp.${process.pid}`;
+    const tmpFile = `${file}.tmp.${process.pid}`;
     await fs.writeFile(tmpFile, JSON.stringify(store), { encoding: 'utf-8', mode: 0o600 });
-    await fs.rename(tmpFile, CACHE_FILE).catch(async (err) => {
+    await fs.rename(tmpFile, file).catch(async (err) => {
       // Windows rename over an existing file can fail on some FS states
       if (err) {
-        await fs.writeFile(CACHE_FILE, JSON.stringify(store), { encoding: 'utf-8', mode: 0o600 });
+        await fs.writeFile(file, JSON.stringify(store), { encoding: 'utf-8', mode: 0o600 });
       }
     });
   } catch {
@@ -104,7 +111,7 @@ export async function cacheClear() {
   loader = null;
   dirty = false;
   try {
-    await fs.unlink(CACHE_FILE);
+    await fs.unlink(cacheFile());
     return true;
   } catch {
     return false;
@@ -112,5 +119,5 @@ export async function cacheClear() {
 }
 
 export function cachePath() {
-  return CACHE_FILE;
+  return cacheFile();
 }

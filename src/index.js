@@ -4,10 +4,10 @@ import { spawnSync } from 'child_process';
 import { extractJsImports } from './extractors/js-ts.js';
 import { extractPythonImports } from './extractors/python.js';
 import { extractRustUses } from './extractors/rust.js';
-import { collectRustModDeclarations, isLocalRustModule } from './extractors/rust.js';
+import { isLocalRustModule } from './extractors/rust.js';
 import { extractPackageJson, extractRequirementsTxt, extractPyProjectToml, extractSetupCfg, extractPipfile, extractSetupPy, extractCargoToml, extractDenoJson } from './extractors/manifests.js';
 import { isBuiltin, extendBuiltins } from './builtins.js';
-import { checkNpmPackage } from './registries/npm.js';
+import { checkNpmPackage, applyNpmPlaceholderSignal } from './registries/npm.js';
 import { checkPyPiPackage } from './registries/pypi.js';
 import { checkRustPackage } from './registries/rust.js';
 import { checkMavenPackage } from './registries/maven.js';
@@ -61,6 +61,12 @@ const SUPPORTED_MANIFESTS = new Set([
 function isSupportedFile(filename) {
   const lower = filename.toLowerCase();
   if (SUPPORTED_MANIFESTS.has(lower) || (lower.startsWith('tsconfig.') && lower.endsWith('.json'))) return true;
+  // requirements*.txt / constraints*.txt variants (requirements-dev.txt,
+  // requirements-test.txt, constraints19.txt, ...) are manifests too. The exact-name
+  // set above only admitted `requirements.txt`, so every variant was invisible to
+  // the scan — a hallucination pinned only in a dev file passed unnoticed. The
+  // pattern mirrors the content branch that consumes these files.
+  if (lower.endsWith('.txt') && (lower.includes('requirements') || lower.includes('reqs') || lower.includes('constraint'))) return true;
   return SUPPORTED_EXTS.has(path.extname(lower));
 }
 
@@ -93,7 +99,11 @@ async function getFilesRecursively(dir, fileList = [], dirNames = null, rootDir 
 
   for (const entry of entries) {
     const lowerName = entry.name.toLowerCase();
-    const isNodeModules = entry.isDirectory() && lowerName === 'node_modules';
+    // Directory ignores are case-folded only where the filesystem is. On a
+    // case-sensitive FS (Linux) a root `Build/` is real source, not output, and
+    // must not be skipped because it lowercases to an ignored name.
+    const foldName = process.platform === 'win32' ? lowerName : entry.name;
+    const isNodeModules = entry.isDirectory() && foldName === 'node_modules';
     // node_modules is not traversed for sources, but ANY node_modules dir at
     // any depth physically satisfies imports from it (vite nested test
     // fixtures). Record its direct children as locally-present packages.
@@ -119,10 +129,10 @@ async function getFilesRecursively(dir, fileList = [], dirNames = null, rootDir 
       continue;
     }
     if (entry.isDirectory()) {
-      if (ALWAYS_IGNORED_DIRS.has(lowerName)) continue;
+      if (ALWAYS_IGNORED_DIRS.has(foldName)) continue;
       // Ambiguous names only block at the scan root: nested `src/build`,
       // `src/out`, `src/env` and friends are real source trees, not output.
-      if (ROOT_ONLY_IGNORED_DIRS.has(lowerName) && dir === rootDir) continue;
+      if (ROOT_ONLY_IGNORED_DIRS.has(foldName) && dir === rootDir) continue;
     }
     const fullPath = path.join(dir, entry.name);
 
@@ -287,6 +297,15 @@ async function loadPrivateScopes(targetDir, rc) {
   return scopes;
 }
 
+// Windows filesystems are case-insensitive but git reports the canonical-case
+// toplevel while --dir keeps whatever case the user typed. Folding here keeps the
+// staged-file set, the index blob map and the isStaged gates agreeing; comparing
+// raw strings let a `c:\` vs `C:\` mismatch drop every staged file.
+const stageKey = (p) => {
+  const fwd = String(p).replace(/\\/g, '/');
+  return process.platform === 'win32' ? fwd.toLowerCase() : fwd;
+};
+
 export async function scanDirectory(targetDir = process.cwd(), options = {}) {
   // Fail-closed: Ensure root directory actually exists!
   try {
@@ -307,6 +326,10 @@ export async function scanDirectory(targetDir = process.cwd(), options = {}) {
 
   // staged mode: only content-read files present in this set (forward-slash absolute paths)
   const stagedFilter = options.stagedFiles || null;
+  // Index blobs for staged files. A pre-commit gate must judge the bytes that
+  // are about to be committed, so content comes from here when present and
+  // only falls back to the working tree otherwise.
+  const stagedContents = options.stagedContents || null;
 
   const rc = options.allowConfig !== false ? await loadRcConfig(targetDir) : null;
   // Per-package suppression (#25): "ignore": ["pkg", "@scope/b"] in
@@ -329,6 +352,18 @@ export async function scanDirectory(targetDir = process.cwd(), options = {}) {
   const scanWarnings = [];
   const localNodeModules = new Set();
   const allFiles = await getFilesRecursively(targetDir, [], dirNames, targetDir, traversalErrors, sentinelScan?.secrets === true, localNodeModules);
+  // --staged: a file can be in the index and gone from the worktree (git rm
+  // --cached, or staged then deleted). Enumeration walked the disk, so those
+  // files were never scanned at all and a hallucinated import passed the gate.
+  if (stagedContents) {
+    const seen = new Set(allFiles.map(stageKey));
+    for (const abs of stagedContents.keys()) {
+      if (!seen.has(abs)) {
+        allFiles.push(abs);
+        seen.add(abs);
+      }
+    }
+  }
   const pathAliases = await loadPathAliases(targetDir);
 
   for (const file of allFiles) {
@@ -341,6 +376,7 @@ export async function scanDirectory(targetDir = process.cwd(), options = {}) {
 
   // Monorepo workspace packages and local Python modules
   const localWorkspacePackages = new Set();
+  const localSelfReferentialImports = new Map();
   // Local Python modules. Two trust levels (#33):
   // - localPyGlobal: package dirs (__init__.py), manifest-declared names and
   //   runtime-created test modules — importable via sys.path tricks, trusted
@@ -360,10 +396,6 @@ export async function scanDirectory(targetDir = process.cwd(), options = {}) {
     if (!localPyScoped.has(key)) localPyScoped.set(key, new Set());
     if (definingFile) localPyScoped.get(key).add(path.resolve(targetDir, path.dirname(definingFile)));
   };
-  // Rust module declarations found in scanned .rs files (`mod x;` -> x.rs
-  // sibling). Keys are lowercase module names; localness is confirmed per-ref
-  // against the declaring file's directory in the filter pass below.
-  const rustModDeclarations = new Map();
   // Maven reactor module artifactIds + module dir names (F-04)
   const localMavenArtifacts = new Set();
 
@@ -404,12 +436,16 @@ export async function scanDirectory(targetDir = process.cwd(), options = {}) {
   // Per-line suppression (#25): a line carrying the `slop-deps-ignore` marker
   // (// or # comment) drops its own dependency refs — the escape hatch that
   // keeps --strict usable without `git commit --no-verify`.
+  // `# noqa` counts too: it is the Python ecosystem's standard "this import is
+  // deliberately unresolved" marker (test fixtures that must fail to import),
+  // so honouring it is the general form rather than a per-project allowlist.
+  const IGNORE_MARKER = /(?:slop-deps-ignore|\bnoqa\b)/i;
   const filterIgnoredLines = (refs, content) => {
-    if (!content.includes('slop-deps-ignore')) return refs;
+    if (!IGNORE_MARKER.test(content)) return refs;
     const srcLines = content.split(/\r?\n/);
     return refs.filter(r => {
       const lineText = srcLines[(r.line || 1) - 1] || '';
-      return !lineText.includes('slop-deps-ignore');
+      return !IGNORE_MARKER.test(lineText);
     });
   };
 
@@ -417,6 +453,34 @@ export async function scanDirectory(targetDir = process.cwd(), options = {}) {
 
   const safeReadFile = async (filePath) => {
     try {
+      const normalized = filePath.replace(/\\/g, '/');
+      // Keys come from git's canonical-case toplevel while the disk walk uses the
+      // casing the user typed; fold on Windows so `c:\` and `C:\` resolve alike.
+      const lookupKey = stageKey(normalized);
+      // Staged content wins over disk: reading the working tree here let a
+      // dirty file hide a hallucinated import behind clean staged text.
+      if (stagedContents) {
+        const staged = stagedContents.get(lookupKey);
+        if (staged !== undefined) {
+          return staged.charCodeAt(0) === 0xFEFF ? staged.slice(1) : staged;
+        }
+        // Fail closed ONLY for files this --staged run is meant to judge. A
+        // missing blob there means the index read failed (oversized blob,
+        // unmerged entry), and reading the disk would silently judge the
+        // worktree instead of what gets committed.
+        //
+        // Files outside the staged set are context, not targets: manifest
+        // branches read them (for workspace names, aliases, private scopes)
+        // before their own isStaged gate, and a committed-but-unstaged
+        // package.json must not turn a clean pre-commit scan into exit 2.
+        if (stagedFilter && stagedFilter.has(lookupKey)) {
+          traversalErrors.push({
+            file: path.relative(targetDir, filePath),
+            message: 'Staged blob could not be read from the git index; file skipped rather than scanned from the working tree.'
+          });
+          return null;
+        }
+      }
       const data = await fs.readFile(filePath, 'utf-8');
       return data.charCodeAt(0) === 0xFEFF ? data.slice(1) : data;
     } catch (err) {
@@ -432,7 +496,7 @@ export async function scanDirectory(targetDir = process.cwd(), options = {}) {
     if (!scanDeps) continue;
     const ext = path.extname(file).toLowerCase();
     const basename = path.basename(file).toLowerCase();
-    const isStaged = !stagedFilter || stagedFilter.has(file.replace(/\\/g, '/'));
+    const isStaged = !stagedFilter || stagedFilter.has(stageKey(file));
 
     // Manifests
     if (basename === 'package.json') {
@@ -486,6 +550,116 @@ export async function scanDirectory(targetDir = process.cwd(), options = {}) {
       if (nameMatch) {
         localWorkspacePackages.add(nameMatch[1].toLowerCase());
         localWorkspacePackages.add(nameMatch[1].toLowerCase().replace(/-/g, '_'));
+      }
+      // Cargo dependency renames (`key = { package = "real-crate" }` and the
+      // `[dependencies.key] package = "real-crate"` sub-table form): `use key`
+      // resolves through the LOCAL KEY, not the registry name. Register the key
+      // in both spellings so the import is not probed; `real-crate` itself
+      // stays probeable because the manifest still has to be verifiable.
+      {
+        // A rename is only a rename when the local key differs from the real
+        // crate name. `serde = { package = "serde" }` must NOT be treated as
+        // local, or the real crate would escape verification entirely.
+        const normalizeKey = (value) => value.trim().replace(/-/g, '_').toLowerCase();
+        const registerCargoKey = (rawKey, packageName) => {
+          const key = rawKey.trim().replace(/^["']|["']$/g, '').toLowerCase();
+          if (!key) return;
+          if (packageName && normalizeKey(packageName) === normalizeKey(key)) return;
+          localWorkspacePackages.add(key);
+          localWorkspacePackages.add(key.replace(/-/g, '_'));
+        };
+        const SECTION_RE = /^\s*\[+([^\]]+)\]+/;
+        const PLAIN_DEPS_RE = /^(?:workspace\.)?(?:dev-|build-)?dependencies$/;
+        const TARGET_DEPS_RE = /^target\.[^.]+(?:\.[^]]*)?\.(?:dev-|build-)?dependencies$/;
+        const SUB_DEPS_KEY_RE = /(?:^|\.)(?:dev-|build-)?dependencies\.(.+)$/;
+        const strValue = (s) => {
+          const dq = s.match(/^\s*"([^"]*)"/);
+          if (dq) return dq[1];
+          const sq = s.match(/^\s*'([^']*)'/);
+          return sq ? sq[1] : null;
+        };
+        const stripComment = (s) => {
+          let quote = null;
+          for (let i = 0; i < s.length; i++) {
+            const ch = s[i];
+            if (quote) {
+              if (ch === '\\' && quote === '"') { i++; continue; }
+              if (ch === quote) quote = null;
+            } else if (ch === '"' || ch === "'") quote = ch;
+            else if (ch === '#') return s.slice(0, i);
+          }
+          return s;
+        };
+        const braceDelta = (s) => {
+          let quote = null;
+          let d = 0;
+          for (let i = 0; i < s.length; i++) {
+            const ch = s[i];
+            if (quote) {
+              if (ch === '\\' && quote === '"') { i++; continue; }
+              if (ch === quote) quote = null;
+            } else if (ch === '"' || ch === "'") quote = ch;
+            else if (ch === '{') d++;
+            else if (ch === '}') d--;
+          }
+          return d;
+        };
+        const DEP_ENTRY_RE = /^\s*(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_-]+))\s*=\s*\{(.*)$/;
+        // Matches `package = "…"` / `package = '…'` only when it starts a field
+        // (start of the table body, or after whitespace/comma), so a feature
+        // string like `"package = x"` is never mistaken for a rename.
+        const PACKAGE_DECL_RE = /(?:^|[\s,{])package\s*=\s*("(?:[^"\\]|\\.)*"|'[^']*')/;
+        const findPackageValue = (text) => {
+          const m = text.match(PACKAGE_DECL_RE);
+          return m ? strValue(m[1]) : null;
+        };
+        let cargoSection = '';
+        let inlinePending = null;
+        for (const rawCargoLine of content.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').split('\n')) {
+          const cargoLine = stripComment(rawCargoLine);
+          const sectionMatch = cargoLine.match(SECTION_RE);
+          if (sectionMatch) {
+            cargoSection = sectionMatch[1].trim();
+            inlinePending = null;
+            continue;
+          }
+          if (inlinePending) {
+            inlinePending.text += `\n${cargoLine}`;
+            inlinePending.depth += braceDelta(cargoLine);
+            if (inlinePending.depth <= 0) {
+              const value = findPackageValue(inlinePending.text);
+              if (value) registerCargoKey(inlinePending.key, value);
+              inlinePending = null;
+            }
+            continue;
+          }
+          const isPlainDeps = PLAIN_DEPS_RE.test(cargoSection) || TARGET_DEPS_RE.test(cargoSection);
+          if (!isPlainDeps) {
+            // `[dependencies.key]` sub-table form: `package = "real"` renames
+            // the table key, so the key is what `use key` resolves to.
+            const subKeyMatch = cargoSection.match(SUB_DEPS_KEY_RE);
+            if (subKeyMatch) {
+              const pkgMatch = cargoLine.match(/^\s*package\s*=\s*(.+)$/);
+              if (pkgMatch) {
+                const value = strValue(pkgMatch[1]);
+                if (value) registerCargoKey(subKeyMatch[1], value);
+              }
+            }
+            continue;
+          }
+          const depEntry = cargoLine.match(DEP_ENTRY_RE);
+          if (depEntry) {
+            const key = depEntry[1] || depEntry[2] || depEntry[3];
+            const tail = depEntry[4] || '';
+            const depth = 1 + braceDelta(tail);
+            if (depth <= 0) {
+              const value = findPackageValue(tail);
+              if (value) registerCargoKey(key, value);
+            } else {
+              inlinePending = { key, text: tail, depth };
+            }
+          }
+        }
       }
       if (!isStaged) continue;
       const rel = path.relative(targetDir, file);
@@ -619,7 +793,9 @@ export async function scanDirectory(targetDir = process.cwd(), options = {}) {
         for (const ref of refs) {
           if (ref.name && !ref.name.includes('/') && !ref.name.startsWith('@')) {
             if (path.basename(path.dirname(path.resolve(targetDir, rel))).toLowerCase() === ref.name.toLowerCase()) {
-              localWorkspacePackages.add(ref.name.toLowerCase());
+              const name = ref.name.toLowerCase();
+              if (!localSelfReferentialImports.has(name)) localSelfReferentialImports.set(name, new Set());
+              localSelfReferentialImports.get(name).add(path.resolve(targetDir, path.dirname(rel)));
             }
           }
         }
@@ -641,6 +817,20 @@ export async function scanDirectory(targetDir = process.cwd(), options = {}) {
         const cre = new RegExp(pyModuleCreateRe.source, 'g');
         while ((cMatch = cre.exec(content)) !== null) {
           addLocalPyModule(cMatch[1], file, true);
+        }
+        // Runtime-registered modules: `sys.modules["name"] = ...` makes `name`
+        // importable without ever being a distribution (SQLAlchemy bootstraps its
+        // test plugin this way). This is the Python-level declaration of a local
+        // module — a shape, not a package-name list.
+        const sysModulesRe = /sys\.modules\s*\[\s*["']([a-zA-Z_][a-zA-Z0-9_.]*)["']\s*\]/g;
+        while ((cMatch = sysModulesRe.exec(content)) !== null) {
+          addLocalPyModule(cMatch[1].split('.')[0], file, true);
+        }
+        // `spec_from_file_location("name", ...)` loads a module from a file that
+        // is resolved at runtime, so `name` is not a registry package either.
+        const specFromFileRe = /spec_from_file_location\s*\(\s*["']([a-zA-Z_][a-zA-Z0-9_.]*)["']/g;
+        while ((cMatch = specFromFileRe.exec(content)) !== null) {
+          addLocalPyModule(cMatch[1].split('.')[0], file, true);
         }
         if (content.includes('__init__.py') && /\.write_text\(/.test(content)) {
           const idRe = /["']([a-zA-Z_][a-zA-Z0-9_]*)["']/g;
@@ -666,9 +856,6 @@ export async function scanDirectory(targetDir = process.cwd(), options = {}) {
       if (content !== null) {
         const rel = path.relative(targetDir, file);
         packageReferences.push(...filterIgnoredLines(extractRustUses(content, rel), content));
-        for (const modName of collectRustModDeclarations(content)) {
-          rustModDeclarations.set(modName, file);
-        }
       }
       continue;
     }
@@ -736,7 +923,7 @@ export async function scanDirectory(targetDir = process.cwd(), options = {}) {
   const sentinelFindings = [];
   if (sentinelScan) {
     for (const file of allFiles) {
-      const isStaged = !stagedFilter || stagedFilter.has(file.replace(/\\/g, '/'));
+      const isStaged = !stagedFilter || stagedFilter.has(stageKey(file));
       if (!isStaged) continue;
       const ext = path.extname(file).toLowerCase();
       const isSlopTarget = sentinelScan.codeSlop && (CODE_SLOP_JS_EXTS.has(ext) || CODE_SLOP_PY_EXTS.has(ext));
@@ -770,7 +957,16 @@ export async function scanDirectory(targetDir = process.cwd(), options = {}) {
       scanWarnings.push(ref);
       continue;
     }
-    if (isBuiltin(ref.name, ref.ecosystem)) continue;
+    // A stdlib module shadows a bare IMPORT of its own name, but a manifest
+    // declaration of that name is a real requirement: `typing`, `logging`,
+    // `dataclasses` etc. are installable PyPI distributions and projects pin them
+    // (`typing; python_version < "3.10"`). Only source imports may be blessed.
+    const isManifestRef = /(?:^|[\\/])(?:requirements[^\\/]*\.txt|constraints[^\\/]*\.txt|pyproject\.toml|setup\.py|setup\.cfg|pipfile|package\.json|cargo\.toml)$/i
+      .test(ref.file || '');
+    if (!isManifestRef && isBuiltin(ref.name, ref.ecosystem, {
+      py2Guarded: ref.py2Guarded === true,
+      lenientStdlib: true
+    })) continue;
 
     // Python local tree check
     if (ref.ecosystem === 'pypi') {
@@ -809,7 +1005,15 @@ export async function scanDirectory(targetDir = process.cwd(), options = {}) {
     // JS/TS + Rust local workspace & local folder checks
     if (ref.ecosystem === 'npm' || ref.ecosystem === 'cargo') {
       const lowerName = ref.name.toLowerCase();
-      if (localWorkspacePackages.has(lowerName)) continue;
+      const isRustSourceRef = ref.ecosystem === 'cargo' && /\.rs$/i.test(ref.file || '');
+      if (ref.ecosystem === 'npm' && localWorkspacePackages.has(lowerName)) continue;
+      if (isRustSourceRef && localWorkspacePackages.has(lowerName)) continue;
+
+      if (ref.ecosystem === 'npm' && ref.file) {
+        const importerDir = path.resolve(targetDir, path.dirname(ref.file));
+        const localDirs = localSelfReferentialImports.get(lowerName);
+        if (localDirs && [...localDirs].some((dir) => importerDir === dir || importerDir.startsWith(dir + path.sep))) continue;
+      }
 
       // #[path = "..."] mod declaration (F-14): resolve the declared target
       // against the real tree; an existing target makes the ref purely local.
@@ -825,9 +1029,9 @@ export async function scanDirectory(targetDir = process.cwd(), options = {}) {
 
       // `mod x;` sibling-module resolution (F-05/F-16): a use of a locally
       // declared module (x.rs next to the declaring file) is not a crate.
-      if (ref.ecosystem === 'cargo' && isLocalRustModule(ref, targetDir, rustModDeclarations.has(ref.name.toLowerCase()) ? rustModDeclarations : null)) continue;
+      if (isRustSourceRef && isLocalRustModule(ref, targetDir)) continue;
 
-      if (ref.ecosystem === 'cargo' && dirNames.has(lowerName)) continue;
+      if (isRustSourceRef && dirNames.has(lowerName)) continue;
 
       let isAlias = false;
       for (const alias of pathAliases) {
@@ -861,6 +1065,17 @@ export async function scanDirectory(targetDir = process.cwd(), options = {}) {
     }
 
     const key = `${ref.ecosystem}:${ref.name.toLowerCase()}`;
+    // Test fixtures deliberately import unresolvable names to exercise error
+    // paths (`import non_existent  # noqa`, a fake package.json dep under
+    // tests/). Marking the ref keeps the finding but lets the verdict be
+    // downgraded instead of failing the gate: a repo must not be un-scannable
+    // because its own fixtures are fake. The marker is a path shape, not a list.
+    if (ref.file) {
+      const normFile = String(ref.file).replace(/\\/g, '/').toLowerCase();
+      if (/(?:^|\/)(?:tests?|__tests__|spec|fixtures?|testdata|test_data)\//.test(normFile)) {
+        ref.fixturePath = true;
+      }
+    }
     if (!refsByKey.has(key)) refsByKey.set(key, []);
     refsByKey.get(key).push(ref);
   }
@@ -868,10 +1083,16 @@ export async function scanDirectory(targetDir = process.cwd(), options = {}) {
   const targetKeys = [...refsByKey.keys()];
   const targets = targetKeys.map(key => refsByKey.get(key)[0]);
   for (const error of traversalErrors) {
+    // Readers record `file` (already target-relative), the traversal records
+    // `path` (absolute). Reading `error.path` blindly crashed the whole scan with
+    // a TypeError when a staged blob could not be read.
+    const relPath = error.path !== undefined
+      ? path.relative(targetDir, error.path).replace(/\\/g, '/')
+      : String(error.file || '').replace(/\\/g, '/');
     scanWarnings.push({
-      name: error.path,
+      name: relPath,
       ecosystem: 'scanner',
-      file: path.relative(targetDir, error.path).replace(/\\/g, '/'),
+      file: relPath,
       status: 'SCAN_ERROR',
       risk: 'WARN',
       exists: null,
@@ -921,7 +1142,13 @@ export async function scanDirectory(targetDir = process.cwd(), options = {}) {
           : target.ecosystem === 'maven' ? `maven:${target.name}`
           : `pypi:${resolvePyPiDistributionName(target.name).toLowerCase()}`;
         const cached = await cacheGet(cacheKey);
-        if (cached) return { ...target, ...cached, cached: true };
+        if (cached) {
+          // A cached entry predating the npm placeholder signal would replay as
+          // VERIFIED/CLEAN and bless a taken-down name in exactly the privacy mode
+          // CI uses. Re-apply it here too, and not only inside checkNpmPackage.
+          const verdict = target.ecosystem === 'npm' ? applyNpmPlaceholderSignal(cached) : cached;
+          return { ...target, ...verdict, cached: true };
+        }
         return {
           ...target,
           status: 'UNKNOWN',
@@ -973,6 +1200,26 @@ export async function scanDirectory(targetDir = process.cwd(), options = {}) {
         if (ref[field] !== undefined) loc[field] = ref[field];
       }
       const occurrence = { ...verdict, ...loc };
+      // A test fixture's deliberately-fake import must not fail the gate for the
+      // whole repository. Keep the finding (a human can still see it) but demote
+      // CRITICAL to an unreachable-package warning, so exit stays 0 unless real
+      // source imports a hallucinated name.
+      if (ref.fixturePath && occurrence.exists === false && occurrence.risk === 'CRITICAL') {
+        occurrence.risk = 'WARN';
+        occurrence.status = 'FIXTURE';
+        occurrence.message = `${occurrence.message} (declared under a test/fixture path; not treated as a gate failure)`;
+      }
+      // A name imported INSIDE an alternative-runtime guard (Jython's `java`, PyPy's
+      // `_pypy_*`) can legitimately exist only off PyPI. The registry says "absent",
+      // but that is not evidence of an AI hallucination: the branch is unreachable on
+      // CPython. Demote to unverifiable instead of inventing a hallucination. This is
+      // a general rule keyed on the guard, not on the name.
+      if (ref.py2Guarded && occurrence.exists === false && occurrence.risk === 'CRITICAL') {
+        occurrence.risk = 'WARN';
+        occurrence.status = 'UNKNOWN';
+        occurrence.exists = null;
+        occurrence.message = `${occurrence.message} (imported inside an alternative-runtime guard; not verifiable against PyPI)`;
+      }
       const occKey = [
         occurrence.ecosystem,
         occurrence.name,
@@ -1007,14 +1254,17 @@ export async function scanDirectory(targetDir = process.cwd(), options = {}) {
 
   const sanitizedFindings = redactSecrets(findings);
 
+  // Byte-order comparison, not localeCompare: findings order must be identical on
+  // every machine and locale, or JSON output differs between dev and CI.
+  const byteCmp = (x, y) => (x < y ? -1 : x > y ? 1 : 0);
   const sortedFindings = [...sanitizedFindings].sort((a, b) => {
-    const fileCmp = (a.file || '').localeCompare(b.file || '');
+    const fileCmp = byteCmp(a.file || '', b.file || '');
     if (fileCmp !== 0) return fileCmp;
     const lineDiff = (a.line || 0) - (b.line || 0);
     if (lineDiff !== 0) return lineDiff;
-    const nameCmp = (a.name || '').localeCompare(b.name || '');
+    const nameCmp = byteCmp(a.name || '', b.name || '');
     if (nameCmp !== 0) return nameCmp;
-    return (a.ecosystem || '').localeCompare(b.ecosystem || '');
+    return byteCmp(a.ecosystem || '', b.ecosystem || '');
   });
 
   return {
@@ -1028,14 +1278,25 @@ export async function scanDirectory(targetDir = process.cwd(), options = {}) {
       clean: sortedFindings.filter(f => f.risk === 'CLEAN').length,
       unknown: sortedFindings.filter(f => !f.dynamic && (f.exists === null || f.status === 'UNKNOWN' || f.status === 'NETWORK_ERROR')).length,
       exists: sortedFindings.filter(f => f.exists === true).length,
-      notExists: sortedFindings.filter(f => f.exists === false).length
+      // `notExists` drives the exit-1 gate, so it must count only findings that
+      // are genuinely blocking. A fixture-demoted finding has exists === false but
+      // risk WARN; counting it here failed whole repos for their own fake fixtures.
+      notExists: sortedFindings.filter(f => f.exists === false && f.risk === 'CRITICAL').length
     }
   };
 }
 
-function git(dir, args) {
-  const res = spawnSync('git', args, { cwd: dir, encoding: 'utf-8', windowsHide: true });
+function git(dir, args, { allowFailure = false } = {}) {
+  const res = spawnSync('git', args, {
+    cwd: dir,
+    encoding: 'utf-8',
+    windowsHide: true,
+    // A staged blob is binary-safe to read but the scan is text-only; keeping
+    // maxBuffer generous stops a large committed file from truncating silently.
+    maxBuffer: 64 * 1024 * 1024
+  });
   if (res.error || res.status !== 0) {
+    if (allowFailure) return null;
     const err = new Error(
       `--staged requires a git repository with staged files (git add). ${res.error ? res.error.message : (res.stderr || '').trim()}`
     );
@@ -1047,21 +1308,43 @@ function git(dir, args) {
 
 export async function scanStagedFiles(targetDir = process.cwd(), options = {}) {
   const topLevel = git(targetDir, ['rev-parse', '--show-toplevel']).trim();
-  const listed = git(targetDir, ['diff', '--cached', '--name-only', '--diff-filter=ACMR'])
-    .split('\n')
-    .map(l => l.trim())
+
+  // -z: without it git C-quotes non-ASCII paths ("caf\303\251.js"), the name
+  // never matches an absolute path, and the file is silently skipped.
+  const listed = git(targetDir, ['diff', '--cached', '--name-only', '-z', '--diff-filter=ACMR'])
+    .split('\0')
     .filter(Boolean);
 
+  // Windows filesystems are case-insensitive, but git reports the canonical-case
+  // toplevel while --dir keeps whatever case the user typed. A plain startsWith()
+  // compared `c:\...` against `C:\...`, matched nothing, and every staged file was
+  // silently dropped — a complete bypass of the gate.
+  const targetRootSelf = stageKey(path.resolve(targetDir));
+  const targetRoot = targetRootSelf + '/';
+
   const stagedFiles = new Set();
+  const stagedRel = new Map(); // folded abs path -> repo-relative path
   for (const rel of listed) {
-    const abs = path.resolve(topLevel, rel).replace(/\\/g, '/');
-    if (abs === path.resolve(targetDir).replace(/\\/g, '/')) continue;
-    if (abs.startsWith(path.resolve(targetDir).replace(/\\/g, '/') + '/')) {
-      stagedFiles.add(abs);
+    const abs = path.resolve(topLevel, rel);
+    const folded = stageKey(abs);
+    if (folded === targetRootSelf) continue;
+    if (folded.startsWith(targetRoot)) {
+      // Store the folded key: the disk walk yields paths in the user's casing and
+      // the isStaged gates compare with the same folded form.
+      stagedFiles.add(folded);
+      stagedRel.set(folded, rel);
     }
   }
 
-  const result = await scanDirectory(targetDir, { ...options, stagedFiles });
+  // Read every staged blob out of the INDEX. `git show :path` is the index
+  // object, so the scan judges what will actually be committed.
+  const stagedContents = new Map();
+  for (const [foldedAbs, rel] of stagedRel) {
+    const blob = git(targetDir, ['show', `:${rel}`], { allowFailure: true });
+    if (blob !== null) stagedContents.set(foldedAbs, blob);
+  }
+
+  const result = await scanDirectory(targetDir, { ...options, stagedFiles, stagedContents });
   result.staged = true;
   result.stagedFileCount = stagedFiles.size;
   return result;

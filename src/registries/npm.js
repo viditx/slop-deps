@@ -5,6 +5,26 @@ import { fetchWithRetry, discardBody } from './http.js';
 const CACHE = new Map();
 const IN_FLIGHT = new Map();
 
+// Protocol signal, not a name list: npm replaces a removed package
+// (malware/legal/name seizure) with a "<x.y.z>-security" placeholder release
+// described as "security holding package". The name resolves, but calling that
+// legitimate would bless a deliberate takedown.
+export function isSecurityHolding(latestVersion, description) {
+  return /^\d+\.\d+\.\d+-security$/.test(latestVersion || '')
+    || String(description || '').trim().toLowerCase() === 'security holding package';
+}
+const SECURITY_HOLDING_MESSAGE = 'npm replaced this package with its security holding placeholder (the original package was removed/taken down). Do not install it.';
+
+// Apply the placeholder signal to a verdict from any source (live registry, the
+// in-memory cache, or the offline replay cache), so a cached VERIFIED/CLEAN entry
+// cannot outlive the fix. Shared by checkNpmPackage and the offline scan path.
+export function applyNpmPlaceholderSignal(verdict) {
+  if (!verdict || verdict.exists !== true) return verdict;
+  if (!isSecurityHolding(verdict.latestVersion, verdict.description)) return verdict;
+  if (verdict.status === 'SUSPICIOUS' && verdict.risk === 'HIGH') return verdict;
+  return { ...verdict, status: 'SUSPICIOUS', risk: 'HIGH', message: SECURITY_HOLDING_MESSAGE };
+}
+
 export async function checkNpmPackage(pkgName) {
   if (CACHE.has(pkgName)) return CACHE.get(pkgName);
   if (IN_FLIGHT.has(pkgName)) return IN_FLIGHT.get(pkgName);
@@ -28,8 +48,14 @@ export async function checkNpmPackage(pkgName) {
     // so an upgraded install would keep reading the placeholder for 24h.
     const persisted = await cacheGet(`npm:v2:${clean.toLowerCase()}`);
     if (persisted) {
-      CACHE.set(pkgName, persisted);
-      return persisted;
+      // Verdicts cached before placeholder detection landed can still read
+      // VERIFIED/CLEAN for up to 24h; re-apply the protocol signal on read and
+      // write the correction back so offline replay cannot resurrect the stale
+      // "legitimate" verdict.
+      const corrected = applyNpmPlaceholderSignal(persisted);
+      CACHE.set(pkgName, corrected);
+      if (corrected !== persisted) cacheSet(`npm:v2:${clean.toLowerCase()}`, corrected);
+      return corrected;
     }
 
     // Encode scoped packages properly: @org/pkg -> @org%2Fpkg
@@ -83,10 +109,12 @@ export async function checkNpmPackage(pkgName) {
 
     // The abbreviated document has no `time`, `description` or `scripts`. Pull
     // the full packument only when the verdict depends on them: a name-based
-    // typosquat candidate, or a package small enough to trip the
-    // install-script / fresh-release heuristics.
+    // typosquat candidate, a package small enough to trip the install-script /
+    // fresh-release heuristics, or a `-security` dist-tag (placeholder
+    // detection needs the description the abbreviated document lacks).
     const abbrevVersions = Object.keys(data.versions || {});
-    const needsFullMetadata = abbrevVersions.length <= 3 || Boolean(findTyposquatCandidate(clean, 'npm'));
+    const needsFullMetadata = abbrevVersions.length <= 3 || Boolean(findTyposquatCandidate(clean, 'npm'))
+      || /^\d+\.\d+\.\d+-security$/.test(data['dist-tags']?.latest || '');
     if (needsFullMetadata && !data.time) {
       try {
         const full = await fetchWithRetry(url, { headers: { 'Accept': 'application/json' } });
@@ -124,6 +152,28 @@ export async function checkNpmPackage(pkgName) {
     const hasInstallScripts = Boolean(
       latestScripts && (latestScripts.install || latestScripts.preinstall || latestScripts.postinstall || latestScripts.prepare)
     );
+    const description = data.description || '';
+
+    // Placeholder check wins over every heuristic below: a taken-down name
+    // is suspicious no matter how legitimate its remaining metadata looks.
+    if (isSecurityHolding(latestTag, description)) {
+      const result = {
+        name: pkgName,
+        ecosystem: 'npm',
+        status: 'SUSPICIOUS',
+        risk: 'HIGH',
+        exists: true,
+        ageDays,
+        ageKnown,
+        versionsCount: versions.length,
+        latestVersion: latestTag || versions[versions.length - 1] || 'none',
+        description,
+        hasInstallScripts,
+        message: SECURITY_HOLDING_MESSAGE
+      };
+      CACHE.set(pkgName, result);
+      return result;
+    }
 
     let status = 'VERIFIED';
     let risk = 'CLEAN';
@@ -172,7 +222,7 @@ export async function checkNpmPackage(pkgName) {
         ageKnown,
         versionsCount: versions.length,
         latestVersion: latestTag || versions[versions.length - 1] || 'none',
-        description: data.description || '',
+        description,
         hasInstallScripts,
         message
       };

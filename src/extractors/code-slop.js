@@ -235,7 +235,7 @@ export function extractCodeSlop(sourceCode, filePath = '') {
   }
 
   // Code rules
-  const codeLines = code.split('\n');
+  const codeLines = code.split(/\r?\n/);
   const commentsByLine = new Map();
   for (const c of comments) {
     if (!commentsByLine.has(c.line)) commentsByLine.set(c.line, c);
@@ -261,7 +261,7 @@ export function extractCodeSlop(sourceCode, filePath = '') {
   const stubbedLines = new Set(candidates.filter(f => f.kind === 'pass-stub').map(f => f.commentLine));
   const final = candidates.filter(f => f.kind === 'pass-stub' || !stubbedLines.has(f.commentLine));
 
-  const srcLines = sourceCode.split('\n');
+  const srcLines = sourceCode.split(/\r?\n/);
   return final.map(f => ({
     name: f.kind,
     type: 'code-slop',

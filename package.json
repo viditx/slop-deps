@@ -1,6 +1,6 @@
 {
   "name": "slop-deps",
-  "version": "0.0.7",
+  "version": "0.0.8",
   "description": "Fast, zero-dependency scanner for unverified package imports, AI-generated hallucinations, code slop, and leaked API keys across npm, PyPI, Crates.io, and Maven/Gradle.",
   "main": "src/index.js",
   "type": "module",
@@ -9,7 +9,11 @@
     "slopdeps": "bin/slop-deps.js"
   },
   "scripts": {
-    "test": "node test/run-tests.js"
+    "test": "node test/run-tests.js",
+    "build:builtins": "node scripts/generate-builtins.js",
+    "verify:builtins": "node scripts/verify-builtins.mjs",
+    "prepare": "node scripts/generate-builtins.js",
+    "prepublishOnly": "node scripts/generate-builtins.js"
   },
   "keywords": [
     "ai",
@@ -39,6 +43,7 @@
     "src",
     "corpus",
     "README.md",
+    "CHANGELOG.md",
     "PRIVACY.md",
     "LICENSE",
     "package.json"

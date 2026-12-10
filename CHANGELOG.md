@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.8] - 2026-12-11
+
+### Fixed
+- **`--staged` reads the git index** (`src/index.js`): staged content now comes from index blobs (`git show :path`), parsed with `-z` so non-ASCII filenames are not silently skipped; files present only in the index are scanned, and an unreadable blob fails closed with a `SCAN_ERROR` instead of falling back to the worktree. Case-variant `--dir` values no longer bypass the gate (Windows path folding).
+- **Rust extraction** (`src/extractors/rust.js`): the comment/string masker is now length- and newline-preserving, so `raw`/`line` stay correct for every `use` (previously empty after line 1, which also starved `--fix`). Handles hashless raw strings (`r"..."`) and nested block comments; in-scope item tracking no longer swallows real crates.
+- **False positives from real-world repos** (found by scanning 32 popular projects): Gradle `plugins { id(...) }` ids are no longer probed as Maven coordinates; PyPI namespace imports resolve to real distributions instead of fabricated dashed names; Cargo `package = "..."` renames are bridged to the Rust import they enable; PEP 735 `{ include-group = ... }` references are no longer reported as packages; docs `.txt` files are no longer parsed as requirements; concatenated dynamic imports (`__import__("x_" + y)`) are no longer treated as package names; a local `mod <name>;` no longer whitelists a manifest dependency of the same name repo-wide; the Gradle Plugin Portal is probed before a coordinate is called a hallucination.
+- **Offline replay** re-applies the npm security-holding placeholder signal, so a stale cached verdict cannot bless a taken-down package in privacy mode.
+- **Test fixtures** that deliberately import unresolvable names are reported but demoted, so a repository is not made un-scannable by its own fixtures; `# noqa` is honoured as the Python suppression marker alongside `slop-deps-ignore`.
+- **`requirements*.txt` variants** (`requirements-dev.txt`, `constraints19.txt`) are now collected — previously only the exact filenames were.
+
+### Changed
+- Builtin/stdlib tables are **generated** (`npm run build:builtins`) from the running interpreters and a recorded shadow-evidence file (`npm run verify:builtins` re-probes every entry against the live registries and fails if any shipped entry names a published package). No hand-maintained name list remains in shipped code; `src/builtins.js` contains no package-name literals.
+- `prepare`/`prepublishOnly` scripts regenerate the builtin tables on install/publish, so a fresh clone has a working scanner immediately.
+- Test suite expanded to 128 tests (128/128 pass).
+
 ## [0.0.7] - 2026-12-09
 
 ### Fixed

@@ -66,6 +66,7 @@ export default CORPUS;
   // 3. Sync all core AST extractors and verification modules directly (Zero Vendor Drift)
   const filesToSync = [
     { src: 'src/builtins.js', dest: 'builtins.js' },
+    { src: 'src/builtins.generated.js', dest: 'builtins.generated.js' },
     { src: 'src/pypi-map.js', dest: 'pypi-map.js' },
     { src: 'src/typosquat.js', dest: 'typosquat.js' },
     { src: 'src/extractors/manifests.js', dest: 'manifests.js' },

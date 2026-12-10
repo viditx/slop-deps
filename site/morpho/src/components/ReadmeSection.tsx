@@ -3,7 +3,7 @@ import { BookOpen, Terminal } from 'lucide-react';
 import { CatState, PixelSittingCat } from './PixelSittingCat';
 
 const GITHUB_REPO_URL = 'https://github.com/viditx/slop-deps';
-const VERSION = 'v0.0.7';
+const VERSION = 'v0.0.8';
 
 type Tab = 'overview' | 'threats' | 'security' | 'story';
 
@@ -259,7 +259,7 @@ export function ReadmeSection() {
                   Red-Teamed Architecture
                 </span>
                 <span className="font-terminal text-xs text-emerald-400 font-bold">
-                  112/112 Tests Green
+                  128/128 Tests Green
                 </span>
               </div>
               <p className="font-terminal text-[11px] text-[#F5F5F0]/75 leading-snug">

@@ -401,12 +401,12 @@ exit 0
   // AI Agent & User Warning Condition: Blocked packages update SYSTEM.md and alert user
   // Sentinel findings (secrets/code slop) print their own dedicated alerts.
   const criticalPackages = findings.filter(f => (f.risk === 'CRITICAL' || f.status === 'HALLUCINATED') && !f.type);
-  if (criticalPackages.length > 0 && !isJson && !isSarif) {
+  if (criticalPackages.length > 0 && !isJson && !isSarif && !isOffline) {
     printUserWarning(criticalPackages.length);
-    // Machine-readable modes are read-only: --json / --sarif must never rewrite
-    // SYSTEM.md as a side effect of a CI scan. Scanning a directory other than
-    // the launch cwd is also side-effect free (#21): instructions files belong
-    // to the project the agent is actually working in.
+    // Machine-readable and privacy modes are read-only: --json / --sarif /
+    // --offline must never rewrite SYSTEM.md as a side effect of a scan.
+    // Scanning a directory other than the launch cwd is also side-effect free
+    // (#21): instructions files belong to the project the agent works in.
     if (path.resolve(targetDir) === path.resolve(process.cwd())) {
       const guardRes = updateAgentSystemInstructions(targetDir, criticalPackages);
       if (guardRes.success) {

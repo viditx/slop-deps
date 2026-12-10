@@ -381,6 +381,169 @@ function unmask(text, strings) {
   return text.replace(new RegExp(PH_START + '(\\d+)' + PH_END, 'g'), (_, i) => strings[+i] ?? '');
 }
 
+// Split masked source on top-level commas. Masking already removed string
+// contents (commas/brackets inside literals are gone), so a plain depth +
+// quote scan is exact here where it would not be on raw source.
+function splitTopLevelCommas(maskedExpr) {
+  const parts = [];
+  let depth = 0;
+  let start = 0;
+  let quote = null;
+  for (let i = 0; i < maskedExpr.length; i++) {
+    const ch = maskedExpr[i];
+    if (quote) {
+      if (ch === '\\') { i++; continue; }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') { quote = ch; continue; }
+    if (ch === '(' || ch === '[' || ch === '{') depth++;
+    else if (ch === ')' || ch === ']' || ch === '}') { if (depth > 0) depth--; }
+    else if (ch === ',' && depth === 0) {
+      parts.push(maskedExpr.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(maskedExpr.slice(start));
+  return parts;
+}
+
+function literalStringValue(expr) {
+  const e = (expr || '').trim();
+  if (e.length < 2) return null;
+  const q = e[0];
+  if ((q === "'" || q === '"' || q === '`') && e[e.length - 1] === q) {
+    const inner = e.slice(1, -1);
+    if (q === '`' && inner.includes('${')) return null;
+    if (inner.replace(/\\./g, '').includes(q)) return null;
+    return inner;
+  }
+  return null;
+}
+
+function isStaticLiteralConcat(expr) {
+  if (!expr || !expr.includes('+')) return false;
+  const parts = expr.split('+');
+  return parts.length > 1 && parts.every((part) => literalStringValue(part.trim()) !== null);
+}
+
+function leadingIdentifierChain(expr) {
+  const m = (expr || '').trim().match(/^[A-Za-z_$][\w$]*(?:\s*\.\s*[A-Za-z_$][\w$]*)*/);
+  return m ? m[0].replace(/\s+/g, '') : null;
+}
+
+// A DYNAMIC finding's name is read as a package name: never raw source text.
+// Cut template interpolation, then keep only a bare specifier / dotted token.
+function sanitizeDynamicName(candidate) {
+  if (!candidate) return null;
+  let s = String(candidate).trim();
+  const tplIdx = s.indexOf('${');
+  if (tplIdx !== -1) s = s.slice(0, tplIdx);
+  s = s.replace(/^['"`]+|['"`]+$/g, '').trim();
+  if (!s) return null;
+  if (/[(){}[\]<>"'`\s,;+]/.test(s)) {
+    const m = s.match(/[A-Za-z0-9@][A-Za-z0-9@._\/:-]*/);
+    if (!m) return null;
+    s = m[0];
+  }
+  if (!s || s === '.' || s === '..') return null;
+  return s;
+}
+
+// Derive the display name for one unresolvable specifier expression (masked
+// space, so commas inside literals cannot split an argument). Returns null
+// when the expression is purely local or already pattern-resolved elsewhere.
+function dynamicNameFromMasked(maskedExpr, strings) {
+  const exprMasked = (maskedExpr || '').trim();
+  if (!exprMasked) return null;
+  const expr = unmask(exprMasked, strings).trim();
+  if (!expr) return null;
+
+  if (expr.includes('${')) {
+    const prefix = sanitizeDynamicName(expr.split('${')[0].replace(/^`+/, ''));
+    if (prefix) return prefix;
+    const inner = expr.match(/\$\{([^}]*)\}/);
+    if (inner) {
+      const chain = leadingIdentifierChain(inner[1].trim());
+      if (chain) return chain;
+      return sanitizeDynamicName(inner[1].trim());
+    }
+    return null;
+  }
+
+  const lit = literalStringValue(expr);
+  if (lit !== null) return lit;
+
+  if (expr.includes('+')) {
+    const firstPart = expr.split('+')[0].trim();
+    const partLit = literalStringValue(firstPart);
+    if (partLit !== null) return partLit;
+    const partChain = leadingIdentifierChain(firstPart);
+    if (partChain) return partChain;
+    return sanitizeDynamicName(firstPart);
+  }
+
+  const callMatch = exprMasked.match(/^([A-Za-z_$][\w$]*(?:\s*\.\s*[A-Za-z_$][\w$]*)*)\s*\(/);
+  if (callMatch) {
+    const callee = callMatch[1].replace(/\s+/g, '');
+    // Nested require/import specifiers are already captured as clean
+    // findings by the pattern pass; re-emitting them as DYNAMIC duplicates.
+    if (callee === 'require' || callee.startsWith('require.') || callee === 'import' || callee.startsWith('import.')) {
+      return null;
+    }
+    const openIdx = exprMasked.indexOf('(', callMatch[1].length);
+    let depth = 0;
+    let closeIdx = -1;
+    let quote = null;
+    for (let i = openIdx; i < exprMasked.length; i++) {
+      const ch = exprMasked[i];
+      if (quote) {
+        if (ch === '\\') { i++; continue; }
+        if (ch === quote) quote = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'" || ch === '`') { quote = ch; continue; }
+      if (ch === '(' || ch === '[' || ch === '{') depth++;
+      else if (ch === ')' || ch === ']' || ch === '}') {
+        depth--;
+        if (depth === 0) { closeIdx = i; break; }
+      }
+    }
+    if (closeIdx !== -1) {
+      const innerMasked = exprMasked.slice(openIdx + 1, closeIdx).trim();
+      if (innerMasked) {
+        let sawLiteral = false;
+        for (const piece of splitTopLevelCommas(innerMasked)) {
+          const pieceUnmasked = unmask(piece, strings).trim();
+          const pieceChain = leadingIdentifierChain(pieceUnmasked);
+          if (pieceChain === 'require' || (pieceChain && pieceChain.startsWith('require.')) ||
+              pieceChain === 'import' || (pieceChain && pieceChain.startsWith('import.'))) {
+            continue;
+          }
+          const pieceLit = literalStringValue(pieceUnmasked);
+          if (pieceLit !== null && pieceLit) {
+            sawLiteral = true;
+            if (!isLocalOrUrlDynamic(pieceLit)) return pieceLit;
+            continue;
+          }
+          if (isStaticLiteralConcat(pieceUnmasked)) {
+            sawLiteral = true;
+            const joined = resolveConcat(pieceUnmasked, strings).trim();
+            if (joined && !isLocalOrUrlDynamic(joined)) return joined;
+          }
+        }
+        // Materialised purely from local path literals: no registry signal.
+        if (sawLiteral) return null;
+      }
+    }
+    return callee;
+  }
+
+  const chain = leadingIdentifierChain(expr);
+  if (chain) return chain;
+  return sanitizeDynamicName(expr);
+}
+
 const TS_PRIMITIVES = new Set([
   'void', 'string', 'number', 'boolean', 'any', 'never', 'unknown', 'symbol', 'bigint', 'object'
 ]);
@@ -623,10 +786,20 @@ export function extractJsImports(sourceCode, filePath = '') {
       const pIdx = masked.indexOf('(', m.index);
       if (pIdx !== -1) seenDynamicParens.add(pIdx);
       if (isLocalOrUrlDynamic(rawSpec)) continue;
+      // Name is the static prefix (or first interpolated identifier), never
+      // the raw `${...}` source — that reads as a package name downstream.
+      let tplName = sanitizeDynamicName(rawSpec.split('${')[0]);
+      if (!tplName) {
+        const inner = rawSpec.match(/\$\{([^}]*)\}/);
+        if (inner) {
+          tplName = sanitizeDynamicName(leadingIdentifierChain(inner[1].trim()) || inner[1].trim());
+        }
+      }
+      if (!tplName || isLocalOrUrlDynamic(tplName)) continue;
       const key = `unknown:tpl:${m.index}`;
       if (!packages.has(key)) {
         packages.set(key, {
-          name: rawSpec,
+          name: tplName,
           ecosystem: 'npm',
           file: filePath,
           line: getLineNumber(newlineOffsets, m.index + 1),
@@ -690,40 +863,36 @@ export function extractJsImports(sourceCode, filePath = '') {
     const rawArg = unmask(rawArgInMasked, strings).trim();
     if (!rawArg) continue;
 
-    const isStringLiteral = (rawArg.startsWith("'") && rawArg.endsWith("'")) ||
-                            (rawArg.startsWith('"') && rawArg.endsWith('"'));
-    const isCleanBacktick = rawArg.startsWith('`') && rawArg.endsWith('`') && !rawArg.includes('${');
+    // Only the FIRST argument decides resolvability: extra arguments are
+    // options (`require.resolve('x', { paths: [...] })`, `import('x', opts)`)
+    // and the pattern pass above already emitted the literal cleanly once.
+    // Judging the whole argument list made every two-argument call emit a
+    // second DYNAMIC finding whose name was the raw source text.
+    const firstArgMasked = splitTopLevelCommas(rawArgInMasked)[0] || '';
+    const firstArg = unmask(firstArgMasked, strings).trim();
+    if (!firstArg) continue;
+    if (literalStringValue(firstArg) !== null) continue;
+    if (isStaticLiteralConcat(firstArg)) continue;
+    if (isLocalOrUrlDynamic(firstArg)) continue;
 
-    let isStaticConcat = false;
-    if (rawArg.includes('+')) {
-      const parts = rawArg.split('+');
-      if (parts.length > 1 && parts.every(part => {
-        const p = part.trim();
-        return (p.startsWith("'") && p.endsWith("'")) ||
-               (p.startsWith('"') && p.endsWith('"')) ||
-               (p.startsWith('`') && p.endsWith('`') && !p.includes('${'));
-      })) {
-        isStaticConcat = true;
-      }
-    }
+    const dynName = sanitizeDynamicName(dynamicNameFromMasked(firstArgMasked, strings));
+    if (!dynName || isLocalOrUrlDynamic(dynName)) continue;
 
-    if (!isStringLiteral && !isCleanBacktick && !isStaticConcat && !isLocalOrUrlDynamic(rawArg)) {
-      const key = `unknown:call:${dMatch.index}`;
-      if (!packages.has(key)) {
-        const callName = dMatch[0].trim();
-        packages.set(key, {
-          name: rawArg,
-          ecosystem: 'npm',
-          file: filePath,
-          line: getLineNumber(newlineOffsets, dMatch.index + 1),
-          raw: `${callName}${rawArg})`,
-          status: 'DYNAMIC',
-          risk: 'WARN',
-          exists: null,
-          dynamic: true,
-          message: `Statically unresolvable dynamic import expression: '${rawArg}'`
-        });
-      }
+    const key = `unknown:call:${dMatch.index}`;
+    if (!packages.has(key)) {
+      const callName = dMatch[0].trim();
+      packages.set(key, {
+        name: dynName,
+        ecosystem: 'npm',
+        file: filePath,
+        line: getLineNumber(newlineOffsets, dMatch.index + 1),
+        raw: `${callName}${rawArg})`,
+        status: 'DYNAMIC',
+        risk: 'WARN',
+        exists: null,
+        dynamic: true,
+        message: `Statically unresolvable dynamic import expression: '${rawArg}'`
+      });
     }
   }
 
@@ -731,16 +900,19 @@ export function extractJsImports(sourceCode, filePath = '') {
   const exportRegex = /(?:^|[;\s}])export\s+\*\s+(?:as\s+[a-zA-Z_$][\w$]*\s+)?from\s+([^'"`\s;\n][^;\n]*)/g;
   let expMatch;
   while ((expMatch = exportRegex.exec(masked)) !== null) {
-    const rawArg = unmask(expMatch[1].trim(), strings).trim();
+    const rawArgMasked = expMatch[1].trim();
+    const rawArg = unmask(rawArgMasked, strings).trim();
     if (!rawArg) continue;
     const isStringLiteral = (rawArg.startsWith("'") && rawArg.endsWith("'")) ||
                             (rawArg.startsWith('"') && rawArg.endsWith('"')) ||
-                            (rawArg.startsWith('`') && rawArg.endsWith('`'));
+                            (rawArg.startsWith('`') && rawArg.endsWith('`') && !rawArg.includes('${'));
     if (!isStringLiteral) {
+      const dynName = sanitizeDynamicName(dynamicNameFromMasked(rawArgMasked, strings));
+      if (!dynName || isLocalOrUrlDynamic(dynName)) continue;
       const key = `unknown:export:${expMatch.index}`;
       if (!packages.has(key)) {
         packages.set(key, {
-          name: rawArg,
+          name: dynName,
           ecosystem: 'npm',
           file: filePath,
           line: getLineNumber(newlineOffsets, expMatch.index + 1),

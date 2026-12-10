@@ -64,6 +64,8 @@ export function extractPythonImports(sourceCode, filePath = '') {
   let pendingText = '';
   let startLineNum = 1;
   let parenDepth = 0;
+  // Active Python 2 version-guard branch: { indent } while inside one, else null.
+  let py2Branch = null;
 
   for (let i = 0; i < rawLines.length; i++) {
     let line = rawLines[i];
@@ -99,11 +101,30 @@ export function extractPythonImports(sourceCode, filePath = '') {
       if (!pendingText) startLineNum = i + 1;
       pendingText += cleanChunk + ' ';
     } else {
+      // A version/platform branch is an ALTERNATIVE RUNTIME path: imports inside it
+      // only exist on that interpreter (2.x, Jython, another platform), where those
+      // module names were stdlib/embedded. Headers are recognised BEFORE the line is
+      // emitted so the guarded imports inherit the flag, and nesting (a `def` inside
+      // the branch) keeps the flag alive until indentation returns to the header.
+      const lineIndent = cleanChunk.length - cleanChunk.trimStart().length;
+      const isHeader = /^\s*(?:if|elif)\s+(?:sys\.)?version_info\s*(?:\[\s*0\s*\]|\.major)\s*(?:<|==|<=)\s*[23]\s*:/.test(cleanChunk)
+        || /^\s*(?:if|elif)\s+sys\.version_info\s*[<]\s*\(?\s*3/.test(cleanChunk)
+        // sys.platform.startswith('java') / platform check gating an alt runtime
+        || /^\s*(?:if|elif)\s+(?:sys\.)?platform\b/.test(cleanChunk)
+        // non-CPython runtime fallbacks (PyPy, Jython implementation checks)
+        || /^\s*(?:if|elif)\s+sys\.(?:implementation|maxsize|pypy_version_info|jython_info)\b/.test(cleanChunk);
+      if (isHeader) {
+        py2Branch = { indent: lineIndent };
+      } else if (py2Branch && cleanChunk.trim() && lineIndent <= py2Branch.indent) {
+        // Dedent past the header closes the branch — clear BEFORE emitting, or the
+        // first statement after the branch inherits the flag.
+        py2Branch = null;
+      }
       if (pendingText) {
-        processedLines.push({ text: (pendingText + cleanChunk).trim(), lineNum: startLineNum });
+        processedLines.push({ text: (pendingText + cleanChunk).trim(), lineNum: startLineNum, py2Guarded: Boolean(py2Branch) });
         pendingText = '';
       } else {
-        processedLines.push({ text: cleanChunk.trim(), lineNum: i + 1 });
+        processedLines.push({ text: cleanChunk.trim(), lineNum: i + 1, py2Guarded: Boolean(py2Branch) });
       }
     }
   }
@@ -171,7 +192,7 @@ function splitPythonStatements(line) {
   return stmts;
 }
 
-  for (const { text: line, lineNum } of processedLines) {
+  for (const { text: line, lineNum, py2Guarded } of processedLines) {
     const statements = splitPythonStatements(line);
     for (const stmt of statements) {
       const trimmed = stmt.trim();
@@ -210,6 +231,7 @@ function splitPythonStatements(line) {
                 ecosystem: 'pypi',
                 file: filePath,
                 line: lineNum,
+                py2Guarded,
                 raw: modulePath
               });
             }
@@ -232,6 +254,7 @@ function splitPythonStatements(line) {
                 ecosystem: 'pypi',
                 file: filePath,
                 line: lineNum,
+                py2Guarded,
                 raw: cleanItem
               });
             }
@@ -244,7 +267,13 @@ function splitPythonStatements(line) {
       PY_DYNAMIC_IMPORT.lastIndex = 0;
       while ((dynMatch = PY_DYNAMIC_IMPORT.exec(stmt)) !== null) {
         const rawModule = dynMatch[1].trim();
-        if (rawModule && !rawModule.startsWith('.')) {
+        // A quoted literal followed by `+` / `%` / `.format(` is a FRAGMENT of a
+        // computed module name, not the module: `__import__("late_import_" + stage)`
+        // is unresolvable, and reporting `late_import_` claimed a package that
+        // never existed. Fall through to the DYNAMIC branch below instead.
+        const tail = stmt.slice(dynMatch.index + dynMatch[0].length);
+        const isFragment = /^\s*(?:\+|%|\.format\s*\(|\.join\s*\()/.test(tail.replace(/^['"]/, ''));
+        if (rawModule && !rawModule.startsWith('.') && !isFragment) {
           const rootPkg = getPythonRootModule(rawModule);
           if (rootPkg) {
             packages.set(packages.size, {
@@ -264,10 +293,14 @@ function splitPythonStatements(line) {
       while ((dynCallMatch = PY_DYNAMIC_CALL.exec(stmt)) !== null) {
         const rawArg = dynCallMatch[1].trim();
         if (!rawArg.startsWith("'") && !rawArg.startsWith('"')) {
+          // Strip a prefix letter and quotes so `f"docs.{x}"` reports `docs.` (the
+          // static head) instead of the raw source text as a package name.
+          const stripped = rawArg.replace(/^(?:[rbfuRBFU]{1,2})?['"]/, '').replace(/['"]$/, '');
+          const name = stripped.split('{')[0].trim() || rawArg;
           const key = `unknown:${lineNum}:${rawArg}`;
           if (!packages.has(key)) {
             packages.set(key, {
-              name: rawArg,
+              name,
               ecosystem: 'pypi',
               file: filePath,
               line: lineNum,

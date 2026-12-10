@@ -6,6 +6,10 @@ export const PYPI_IMPORT_TO_DIST = new Map([
   ['cv2', 'opencv-python'],
   ['sklearn', 'scikit-learn'],
   ['bs4', 'beautifulsoup4'],
+  // Sphinx ecosystem: the dist uses a dash where the import uses none.
+  ['sphinxlint', 'sphinx-lint'],
+  // pyannotate ships its importable package as `pyannotate_runtime`.
+  ['pyannotate_runtime', 'pyannotate'],
   ['dateutil', 'python-dateutil'],
   ['openssl', 'pyOpenSSL'],
   ['dotenv', 'python-dotenv'],
@@ -67,6 +71,12 @@ export function extendImportMap(entries) {
   }
 }
 
+// google.cloud.vision_v1 ships in google-cloud-vision: the _v<N> client-version
+// suffix is a module rename, not part of the dist name (google-cloud-vision-v1 404s).
+function googleServiceSegment(segment) {
+  return segment.replace(/_v\d+(?:alpha|beta)?$/i, '').replace(/_/g, '-');
+}
+
 export function resolvePyPiDistributionName(importName) {
   const lower = importName.toLowerCase();
   const extra = EXTRA_MAP.get(lower);
@@ -80,41 +90,89 @@ export function resolvePyPiDistributionName(importName) {
     return 'pywin32';
   }
 
-  // Google authentication and APIs
-  if (lower.startsWith('google.oauth2') || lower.startsWith('google.auth')) {
-    return 'google-auth';
-  }
+  const parts = lower.split('.');
+  if (parts.length > 1) {
+    const [root, second, third, fourth, fifth] = parts;
 
-  // PEP 420 namespace packages: Google Cloud, Google AI, Azure, OpenTelemetry
-  if (lower.startsWith('google.cloud.')) {
-    return `google-cloud-${lower.slice(13).replace(/_/g, '-')}`;
-  }
-  if (lower.startsWith('google.ai.')) {
-    return `google-ai-${lower.slice(10).replace(/_/g, '-')}`;
-  }
-  if (lower === 'google.protobuf') {
-    return 'protobuf';
-  }
-  if (lower.startsWith('google.')) {
-    return `google-${lower.slice(7).replace(/_/g, '-')}`;
-  }
-  if (lower.startsWith('azure.')) {
-    return lower.replace(/\./g, '-');
-  }
-  if (lower.startsWith('opentelemetry.')) {
-    // Core API submodules live in opentelemetry-api, SDK in opentelemetry-sdk.
-    // The dots-to-dashes fallback would invent names like 'opentelemetry-trace' that 404 on PyPI.
-    if (lower.startsWith('opentelemetry.sdk')) {
-      return 'opentelemetry-sdk';
+    // PEP 420 namespace packages whose dist granularity is finer than the root:
+    // resolve to the real service-level dist, truncating deeper submodule segments
+    // (they live inside that dist, they are not dists themselves).
+    if (root === 'google') {
+      if (lower.startsWith('google.oauth2') || lower.startsWith('google.auth')) {
+        return 'google-auth';
+      }
+      if (second === 'protobuf') {
+        return 'protobuf';
+      }
+      if (second === 'cloud' && third) {
+        return `google-cloud-${googleServiceSegment(third)}`;
+      }
+      if (second === 'ai' && third) {
+        return `google-ai-${googleServiceSegment(third)}`;
+      }
+      // Bare google.ai is a namespace group with no single dist (google-ai 404s);
+      // probe the literal root instead of inventing a service dist.
+      if (second === 'ai') {
+        return 'google';
+      }
+      return `google-${second.replace(/_/g, '-')}`;
     }
-    if (/^opentelemetry\.(?:trace|metrics|propagators|context|baggage|attributes|util|environment)$/.test(lower)) {
+    if (root === 'azure') {
+      // Azure dists are at most azure-<group>-<service> (azure-storage-blob, azure-mgmt-compute).
+      return parts.slice(0, 3).join('-').replace(/_/g, '-');
+    }
+    if (root === 'opentelemetry') {
+      if (second === 'sdk') {
+        return 'opentelemetry-sdk';
+      }
+      if (second === 'exporter') {
+        if (!third) {
+          // The extractor yields bare opentelemetry.exporter for exporter.otlp.proto.*
+          // imports; the otlp umbrella is the real dist shipping that namespace base.
+          return 'opentelemetry-exporter-otlp';
+        }
+        if (third === 'otlp') {
+          if (fourth === 'proto' && fifth === 'grpc') return 'opentelemetry-exporter-otlp-proto-grpc';
+          if (fourth === 'proto' && fifth === 'http') return 'opentelemetry-exporter-otlp-proto-http';
+          return 'opentelemetry-exporter-otlp';
+        }
+        return `opentelemetry-exporter-${third.replace(/_/g, '-')}`;
+      }
+      if (second === 'instrumentation') {
+        return third
+          ? `opentelemetry-instrumentation-${third.replace(/_/g, '-')}`
+          : 'opentelemetry-instrumentation';
+      }
+      if (second === 'semconv') {
+        return 'opentelemetry-semantic-conventions';
+      }
+      // trace/metrics/context/_logs/logs/baggage/... all ship in opentelemetry-api.
+      // Probing that real dist verifies the family; inventing opentelemetry-<submodule>
+      // names (opentelemetry-_logs, opentelemetry-logs) 404s and became a false CRITICAL.
       return 'opentelemetry-api';
     }
-    return lower.replace(/\./g, '-');
+    if (root === 'zope' || root === 'backports') {
+      // These namespace dists keep the dot in their real PyPI name (zope.interface,
+      // backports.zoneinfo); deeper segments are submodules of that dist.
+      return `${root}.${second}`;
+    }
+    if (root === 'paho') {
+      return 'paho-mqtt';
+    }
+
+    // Unknown dotted import: probe the literal root, mapped through the table when
+    // known (PIL.Image -> Pillow, grpc.* -> grpcio). Never synthesise a-b-c from a.b.c —
+    // a 404 on a name we invented must not become a hallucination verdict; with the
+    // root literal a 404 corresponds to a name actually present in source.
+    const rootExtra = EXTRA_MAP.get(root);
+    if (rootExtra) return rootExtra;
+    if (PYPI_IMPORT_TO_DIST.has(root)) return PYPI_IMPORT_TO_DIST.get(root);
+    return importName.split('.')[0];
   }
-  if (lower.startsWith('paho.')) {
-    return lower.replace(/\./g, '-');
-  }
+
+  // Bare namespace roots that are not themselves dists but ship via one real dist.
+  if (lower === 'opentelemetry') return 'opentelemetry-api';
+  if (lower === 'paho') return 'paho-mqtt';
 
   return importName;
 }
