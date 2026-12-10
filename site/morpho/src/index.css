@@ -1,5 +1,9 @@
 @import "tailwindcss";
 
+:root {
+  color-scheme: dark;
+}
+
 /* Self-hosted fonts (I-2): no Google Fonts CDN call, works fully offline.
    JetBrains Mono file is a variable font (wght 400-800) instanced per weight. */
 @font-face {

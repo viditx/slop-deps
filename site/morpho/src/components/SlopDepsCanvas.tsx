@@ -19,12 +19,46 @@ import {
 
 const CORE_PARTICLE_COUNT = 2400;
 const BOUNCER_PARTICLE_COUNT = 902;
+const SNOWFLAKE_COUNT = 96;
 const INTRO_SEEN_SESSION_KEY = 'slop_deps_intro_seen';
 
 const MONO_CORE_COLOR = '#F5F5F0';
 const MONO_DOT_SMALL = '#6E7485';
 const MONO_DOT_MID = '#8C93A4';
 const MONO_DOT_LARGE = '#BEC4D2';
+
+interface SnowFlake {
+  x: number;
+  y: number;
+  vy: number;
+  swayAmp: number;
+  swaySpeed: number;
+  phase: number;
+  size: number;
+  alpha: number;
+  isCross: boolean;
+}
+
+function createSnowflakes(width: number, height: number): SnowFlake[] {
+  const flakes: SnowFlake[] = [];
+  for (let i = 0; i < SNOWFLAKE_COUNT; i++) {
+    const isHero = i < 20;
+    const isMid = !isHero && i < 52;
+    const size = isHero ? 3 : isMid ? 2 : 1.5;
+    flakes.push({
+      x: Math.random() * width,
+      y: Math.random() * height,
+      vy: isHero ? 0.85 + Math.random() * 0.45 : isMid ? 0.55 + Math.random() * 0.35 : 0.32 + Math.random() * 0.28,
+      swayAmp: isHero ? 0.55 : isMid ? 0.38 : 0.22,
+      swaySpeed: 0.015 + Math.random() * 0.02,
+      phase: Math.random() * Math.PI * 2,
+      size,
+      alpha: isHero ? 0.65 + Math.random() * 0.25 : isMid ? 0.42 + Math.random() * 0.25 : 0.25 + Math.random() * 0.22,
+      isCross: isHero && i % 2 === 0,
+    });
+  }
+  return flakes;
+}
 
 function shouldSkipIntroOnInit(): boolean {
   if (typeof window === 'undefined') return false;
@@ -409,6 +443,10 @@ export function SlopDepsCanvas() {
       height - 165,
       typeof window !== 'undefined' ? window.scrollY || 0 : 0
     );
+    const snowflakes = createSnowflakes(width, height);
+    const reduceSnowMotion =
+      typeof window !== 'undefined' &&
+      Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
 
     const cpuCores =
       typeof navigator !== 'undefined' ? navigator.hardwareConcurrency || 4 : 4;
@@ -731,6 +769,10 @@ export function SlopDepsCanvas() {
     const handleResize = () => {
       configureViewport();
       rebuildAfterFontsLoaded();
+      for (let i = 0; i < snowflakes.length; i++) {
+        if (snowflakes[i].x > width) snowflakes[i].x = Math.random() * width;
+        if (snowflakes[i].y > height) snowflakes[i].y = Math.random() * height;
+      }
     };
 
     const handlePointerMove = (e: PointerEvent) => {
@@ -1089,6 +1131,35 @@ export function SlopDepsCanvas() {
               cornerDim,
               cornerDim
             );
+          }
+        }
+      }
+
+      // Render gentle pixel snowfall across the cosmic backdrop
+      if (currentPhase === 'main') {
+        const snowFade = initialSkip ? 1 : Math.min(1, elapsed / 650);
+        ctx.fillStyle = MONO_CORE_COLOR;
+        for (let i = 0; i < snowflakes.length; i++) {
+          const sf = snowflakes[i];
+          if (!reduceSnowMotion) {
+            sf.phase += sf.swaySpeed * dtScale;
+            sf.y += sf.vy * dtScale;
+            sf.x += fastSin(sf.phase) * sf.swayAmp * dtScale;
+            if (sf.y > height + 8) {
+              sf.y = -8;
+              sf.x = Math.random() * width;
+            }
+            if (sf.x < -8) sf.x = width + 8;
+            else if (sf.x > width + 8) sf.x = -8;
+          }
+          ctx.globalAlpha = sf.alpha * snowFade;
+          const px = sf.x | 0;
+          const py = sf.y | 0;
+          if (sf.isCross) {
+            ctx.fillRect(px - 1, py, 3, 1);
+            ctx.fillRect(px, py - 1, 1, 3);
+          } else {
+            ctx.fillRect(px, py, sf.size, sf.size);
           }
         }
       }

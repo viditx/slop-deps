@@ -675,11 +675,11 @@ export function SlopDropBox() {
             isDragging
               ? 'bg-[#F5F5F0] scale-[1.015]'
               : isHovered
-                ? 'bg-[#F5F5F0]/75'
-                : 'bg-[#F5F5F0]/38'
+                ? 'bg-[#F5F5F0]/90'
+                : 'bg-[#F5F5F0]/70'
           }`}
         >
-          <div className="relative bg-[#080A0F]/95 pixel-card-clip overflow-hidden">
+          <div className="relative bg-[#080A0F]/95 border border-[#F5F5F0]/30 pixel-card-clip overflow-hidden">
             {/* Interactive Drop Area */}
             <div
               data-testid="slop-drop-zone"

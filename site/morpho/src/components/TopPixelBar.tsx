@@ -296,7 +296,7 @@ export function TopPixelBar({ visible, docked, customImageSrc }: TopPixelBarProp
             className={`group relative inline-flex items-center p-[2px] pixel-pill-clip pixel-btn-anim cursor-pointer whitespace-nowrap shrink-0 min-h-[36px] sm:min-h-0 ${
               isAboutActive
                 ? 'bg-[#F5F5F0]'
-                : 'bg-[#F5F5F0]/35 hover:bg-[#F5F5F0]'
+                : 'bg-[#F5F5F0]/55 hover:bg-[#F5F5F0]'
             }`}
           >
             <span
@@ -323,7 +323,7 @@ export function TopPixelBar({ visible, docked, customImageSrc }: TopPixelBarProp
             href="feedback.html"
             data-testid="pixel-feedback-btn"
             title="Rate slop-deps and share feedback"
-            className="group relative inline-flex items-center p-[2px] bg-[#F5F5F0]/35 hover:bg-[#F5F5F0] pixel-pill-clip pixel-btn-anim cursor-pointer whitespace-nowrap shrink-0 min-h-[36px] sm:min-h-0"
+            className="group relative inline-flex items-center p-[2px] bg-[#F5F5F0]/55 hover:bg-[#F5F5F0] pixel-pill-clip pixel-btn-anim cursor-pointer whitespace-nowrap shrink-0 min-h-[36px] sm:min-h-0"
           >
             <span className="pixel-btn-sheen inline-flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3 py-1.5 sm:py-2 font-pixel text-[10px] sm:text-xs uppercase tracking-[0.08em] pixel-pill-clip transition-colors duration-150 bg-[#080A0F] text-[#F5F5F0]">
               <span className="w-1.5 h-1.5 rounded-full bg-[#F5F5F0] animate-pulse"></span>
@@ -339,7 +339,7 @@ export function TopPixelBar({ visible, docked, customImageSrc }: TopPixelBarProp
             rel="noreferrer"
             data-testid="top-right-image-slot"
             title="GitHub Repository"
-            className="group relative p-[2px] bg-[#F5F5F0]/35 hover:bg-[#F5F5F0] pixel-pill-clip pixel-btn-anim shrink-0 cursor-pointer block min-h-[36px] min-w-[36px] sm:min-h-0 sm:min-w-0"
+            className="group relative p-[2px] bg-[#F5F5F0]/55 hover:bg-[#F5F5F0] pixel-pill-clip pixel-btn-anim shrink-0 cursor-pointer block min-h-[36px] min-w-[36px] sm:min-h-0 sm:min-w-0"
           >
             <div className="pixel-btn-sheen w-7 h-7 sm:w-9 sm:h-9 bg-[#080A0F] pixel-pill-clip flex items-center justify-center overflow-hidden text-[#F5F5F0]/80">
               {customImageSrc ? (
