@@ -1179,7 +1179,7 @@ export function SlopDepsCanvas() {
             <span
               className={`ml-1.5 sm:ml-2 px-1.5 sm:px-2 py-0.5 border border-[#F5F5F0]/30 bg-[#040507] font-pixel text-[9px] sm:text-[10px] uppercase tracking-[0.06em] transition-colors duration-150 ${
                 copiedHeroChip
-                  ? 'text-emerald-400 border-emerald-400/50'
+                  ? 'text-white border-[#F5F5F0]'
                   : 'text-[#F5F5F0]/80 group-hover:text-[#F5F5F0]'
               }`}
             >

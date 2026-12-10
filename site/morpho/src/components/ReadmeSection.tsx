@@ -128,7 +128,7 @@ export function ReadmeSection() {
             {/* Quick Command Box */}
             <div className="flex flex-wrap items-center justify-between gap-2.5 bg-[#040507] border border-[#F5F5F0]/20 p-2.5 sm:px-3.5">
               <div className="flex items-center gap-2 font-terminal text-xs sm:text-sm text-[#F5F5F0]">
-                <Terminal className="w-3.5 h-3.5 text-emerald-400" />
+                <Terminal className="w-3.5 h-3.5 text-[#F5F5F0]" />
                 <span>$ slopdeps</span>
                 <span className="text-[#F5F5F0]/65 text-[11px] hidden sm:inline">
                   or: slopdeps &lt;dir&gt;
@@ -177,12 +177,12 @@ export function ReadmeSection() {
                 </p>
               </div>
 
-              <div className="border border-emerald-400/30 bg-emerald-400/5 p-2.5 flex flex-col gap-0.5">
+              <div className="border border-[#F5F5F0]/30 bg-[#F5F5F0]/5 p-2.5 flex flex-col gap-0.5">
                 <div className="flex items-center justify-between">
-                  <span className="font-terminal text-xs font-bold text-emerald-400">
+                  <span className="font-terminal text-xs font-bold text-[#F5F5F0]">
                     VERIFIED
                   </span>
-                  <span className="font-pixel text-[8px] uppercase px-1 border border-emerald-400/40 text-emerald-400">
+                  <span className="font-pixel text-[8px] uppercase px-1 border border-[#F5F5F0]/40 text-[#F5F5F0]">
                     clean
                   </span>
                 </div>
@@ -203,7 +203,7 @@ export function ReadmeSection() {
               </div>
               <a
                 href="feedback.html"
-                className="inline-flex items-center gap-1 font-pixel text-[9px] uppercase tracking-[0.06em] text-emerald-400 hover:text-emerald-300 transition-colors"
+                className="inline-flex items-center gap-1 font-pixel text-[9px] uppercase tracking-[0.06em] text-[#F5F5F0]/85 hover:text-white transition-colors"
               >
                 <span>rate & feedback &rarr;</span>
               </a>
@@ -241,7 +241,7 @@ export function ReadmeSection() {
 
             <div className="border border-[#F5F5F0]/15 bg-[#040507] p-3 font-terminal text-xs text-[#F5F5F0]/75 leading-relaxed">
               <p>
-                <strong className="text-[#F5F5F0]">Attack Surface:</strong> Attackers monitor LLM outputs, register the non-existent package names on public registries, and wait for unsuspecting developers to run <code className="text-emerald-400">npm install</code> or <code className="text-emerald-400">pip install</code>.
+                <strong className="text-[#F5F5F0]">Attack Surface:</strong> Attackers monitor LLM outputs, register the non-existent package names on public registries, and wait for unsuspecting developers to run <code className="text-[#F5F5F0]">npm install</code> or <code className="text-[#F5F5F0]">pip install</code>.
               </p>
             </div>
           </div>
@@ -253,12 +253,12 @@ export function ReadmeSection() {
             data-testid="readme-security-block"
             className="flex flex-col gap-3 animate-context-item-in"
           >
-            <div className="border border-emerald-400/30 bg-emerald-400/5 p-3 flex flex-col gap-2">
+            <div className="border border-[#F5F5F0]/30 bg-[#F5F5F0]/5 p-3 flex flex-col gap-2">
               <div className="flex items-center justify-between">
-                <span className="font-pixel text-xs text-emerald-400 uppercase tracking-[0.06em]">
+                <span className="font-pixel text-xs text-[#F5F5F0] uppercase tracking-[0.06em]">
                   Red-Teamed Architecture
                 </span>
-                <span className="font-terminal text-xs text-emerald-400 font-bold">
+                <span className="font-terminal text-xs text-[#F5F5F0] font-bold">
                   128/128 Tests Green
                 </span>
               </div>
@@ -282,9 +282,9 @@ export function ReadmeSection() {
         {/* TAB 4: MY NOTE (WRITTEN BY VIDIT) */}
         {activeTab === 'story' && (
           <div className="flex flex-col gap-3.5 animate-context-item-in">
-            <div className="border border-emerald-400/30 bg-emerald-400/5 p-3.5 flex flex-col gap-2.5">
+            <div className="border border-[#F5F5F0]/30 bg-[#F5F5F0]/5 p-3.5 flex flex-col gap-2.5">
               <div className="flex items-center justify-between">
-                <span className="font-pixel text-xs text-emerald-400 uppercase tracking-[0.06em]">
+                <span className="font-pixel text-xs text-[#F5F5F0] uppercase tracking-[0.06em]">
                   My note (written by me)
                 </span>
                 <span className="font-terminal text-[11px] text-[#F5F5F0]/60">
