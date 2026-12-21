@@ -1,4 +1,4 @@
-import { promises as fs, existsSync } from 'fs';
+import { promises as fs, existsSync, realpathSync } from 'fs';
 import path from 'path';
 import { spawnSync } from 'child_process';
 import { extractJsImports } from './extractors/js-ts.js';
@@ -1466,6 +1466,12 @@ function git(dir, args, { allowFailure = false } = {}) {
 
 export async function scanStagedFiles(targetDir = process.cwd(), options = {}) {
   const topLevel = git(targetDir, ['rev-parse', '--show-toplevel']).trim();
+  const resolveCanonical = (dirPath) => {
+    const abs = path.resolve(dirPath);
+    try { return realpathSync.native(abs); } catch { return abs; }
+  };
+  const canonicalTop = resolveCanonical(topLevel);
+  const canonicalTarget = resolveCanonical(targetDir);
 
   // -z: without it git C-quotes non-ASCII paths ("caf\303\251.js"), the name
   // never matches an absolute path, and the file is silently skipped.
@@ -1473,17 +1479,17 @@ export async function scanStagedFiles(targetDir = process.cwd(), options = {}) {
     .split('\0')
     .filter(Boolean);
 
-  // Windows filesystems are case-insensitive, but git reports the canonical-case
-  // toplevel while --dir keeps whatever case the user typed. A plain startsWith()
-  // compared `c:\...` against `C:\...`, matched nothing, and every staged file was
-  // silently dropped — a complete bypass of the gate.
-  const targetRootSelf = stageKey(path.resolve(targetDir));
+  // Windows filesystems are case-insensitive and os.tmpdir() can return 8.3 short
+  // names (`RUNNER~1`) while git reports the canonical long name (`runneradmin`).
+  // Canonicalize both roots before startsWith() or every staged file is silently
+  // dropped — a complete bypass of the gate.
+  const targetRootSelf = stageKey(canonicalTarget);
   const targetRoot = targetRootSelf + '/';
 
   const stagedFiles = new Set();
   const stagedRel = new Map(); // folded abs path -> repo-relative path
   for (const rel of listed) {
-    const abs = path.resolve(topLevel, rel);
+    const abs = path.resolve(canonicalTop, rel);
     const folded = stageKey(abs);
     if (folded === targetRootSelf) continue;
     if (folded.startsWith(targetRoot)) {
@@ -1502,7 +1508,7 @@ export async function scanStagedFiles(targetDir = process.cwd(), options = {}) {
     if (blob !== null) stagedContents.set(foldedAbs, blob);
   }
 
-  const result = await scanDirectory(targetDir, { ...options, stagedFiles, stagedContents });
+  const result = await scanDirectory(canonicalTarget, { ...options, stagedFiles, stagedContents });
   result.staged = true;
   result.stagedFileCount = stagedFiles.size;
   return result;
