@@ -19,7 +19,7 @@ export function printBanner() {
   console.log(`${c.dim}slop-deps v${VERSION}${c.reset}\n`);
 }
 
-export function printResults(findings, stats) {
+export function printResults(findings, stats, { verbose = false } = {}) {
   if (findings.length === 0) {
     console.log(`  ${c.green}✔${c.reset} No foreign packages found to verify.\n`);
     return;
@@ -32,7 +32,15 @@ export function printResults(findings, stats) {
   const warn = findings.filter(f => f.risk === 'WARN');
   const clean = findings.filter(f => f.risk === 'CLEAN');
 
-  const issues = [...critical, ...high, ...warn];
+  // Non-gating notices flood default output on real repos (a monorepo can
+  // carry hundreds of dynamic imports and deliberately-fake fixture imports):
+  // collapse them to one counted line by default, list every one under
+  // --verbose. JSON output is unaffected — findings still carry them all.
+  const dynamicWarn = warn.filter(f => f.dynamic);
+  const fixtureWarn = warn.filter(f => f.status === 'FIXTURE');
+  const shownWarn = verbose ? warn : warn.filter(f => !f.dynamic && f.status !== 'FIXTURE');
+
+  const issues = [...critical, ...high, ...shownWarn];
 
   if (issues.length > 0) {
     for (const item of issues) {
@@ -56,6 +64,13 @@ export function printResults(findings, stats) {
     }
   }
 
+  if (!verbose && (dynamicWarn.length > 0 || fixtureWarn.length > 0)) {
+    const breakdown = [];
+    if (dynamicWarn.length > 0) breakdown.push(`${dynamicWarn.length} dynamic import${dynamicWarn.length > 1 ? 's' : ''} not statically resolvable`);
+    if (fixtureWarn.length > 0) breakdown.push(`${fixtureWarn.length} in test/fixture paths`);
+    console.log(`  ${c.yellow}▲${c.reset} ${breakdown.join(', ')} — not printed individually; run with --verbose to list them.\n`);
+  }
+
   // Summary line
   const parts = [];
   if (critical.length > 0) {
@@ -67,7 +82,7 @@ export function printResults(findings, stats) {
   }
 
   if (parts.length > 0) {
-    console.log(`  ${parts.join(', ')} (${pkgCount} packages checked, ${stats.total} finding${stats.total === 1 ? '' : 's'})\n`);
+    console.log(`  ${parts.join(', ')} (${pkgCount} unique packages checked, ${stats.total} import reference${stats.total === 1 ? '' : 's'})\n`);
   } else {
     console.log(`  ${c.green}✔${c.reset} All ${pkgCount} packages verified on registry.\n`);
   }
@@ -83,6 +98,17 @@ export function printResults(findings, stats) {
       if (seenNotes.has(key)) continue;
       seenNotes.add(key);
       console.log(`    ${n.name} (${n.ecosystem}) — ${n.message}`);
+    }
+    console.log('');
+  }
+
+  // Informational notices (unresolved versionless Gradle plugins). Hidden by
+  // default so a clean multi-module build prints no warnings; --verbose lists them.
+  const infos = findings.filter(f => f.risk === 'INFO');
+  if (verbose && infos.length > 0) {
+    console.log(`  ${c.dim}Info${c.reset} (${infos.length} unresolved, not probed):`);
+    for (const item of infos) {
+      console.log(`    ${c.dim}${item.file}${item.line ? `:${item.line}` : ''}${c.reset} ${item.name} — ${item.message || 'unresolved'}`);
     }
     console.log('');
   }

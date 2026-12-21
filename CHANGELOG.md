@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.8.1] - 2026-12-11
+
+### Fixed
+- **Gradle versionless plugins** in multi-module builds resolve from the root build file, settings `pluginManagement`, or the version catalog instead of warning on every submodule; unresolvable ones are reported at INFO level (see `--verbose`) rather than as warnings.
+- **Secret scanning is on by default** (opt out with `--no-secrets` or `"secrets": false`). Test certificates, docs example keys, and loopback DB URLs are demoted so deliberate fixtures do not fail the gate, while a bare fake import in real source still exits 1.
+- **Summary counts** now say "unique packages checked, N import references" instead of calling every parsed reference a "finding".
+- **Type-only TypeScript imports** (`import type ... from`) resolve through the DefinitelyTyped publishing convention (`foo` → `@types/foo`, `@org/foo` → `@types/org__foo`) instead of being reported as hallucinated runtime packages.
+- **JavaScript reserved words** (`new`, `typeof`, `await`, …) are no longer read as dynamic package names, and a member access on a call result (`makeUrl(x).href`) no longer reports the callee as a package.
+- **Secret detection** ignores document paths carrying a fragment or query (`README.md#authentication`), relative traversal (`../../packages/...`) and route/identifier values — key-shaped material in real source still gates.
+- **Default output** collapses non-gating notices (dynamic imports that are not statically resolvable, fixtures under test paths) into one counted line; `--verbose` lists every one. JSON output is unchanged and still carries them all.
+- **`check` on security-holding/suspicious packages** prints `▲ SUSPICIOUS` instead of contradicting itself with `✔ VERIFIED` above the warning.
+- **`.slopdepsrc.json` UTF-8 BOM stripping** in both `loadRcConfig` and `loadSentinelProfile`, so configs saved by Windows PowerShell 5.1 or Notepad no longer silently disable `codeSlop` or `secrets` toggles.
+
+### Changed
+- Test suite expanded to 137 assertions (137/137 pass).
+
 ## [0.0.8] - 2026-12-11
 
 ### Fixed

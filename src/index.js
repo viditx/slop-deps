@@ -7,7 +7,7 @@ import { extractRustUses } from './extractors/rust.js';
 import { isLocalRustModule } from './extractors/rust.js';
 import { extractPackageJson, extractRequirementsTxt, extractPyProjectToml, extractSetupCfg, extractPipfile, extractSetupPy, extractCargoToml, extractDenoJson } from './extractors/manifests.js';
 import { isBuiltin, extendBuiltins } from './builtins.js';
-import { checkNpmPackage, applyNpmPlaceholderSignal } from './registries/npm.js';
+import { checkNpmPackage, applyNpmPlaceholderSignal, npmTypesPackageName } from './registries/npm.js';
 import { checkPyPiPackage } from './registries/pypi.js';
 import { checkRustPackage } from './registries/rust.js';
 import { checkMavenPackage } from './registries/maven.js';
@@ -50,6 +50,10 @@ const ROOT_ONLY_IGNORED_DIRS = new Set([
 const SUPPORTED_EXTS = new Set(['.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.vue', '.svelte', '.astro', '.py', '.pyi', '.rs', '.kt', '.kts', '.gradle']);
 const CODE_SLOP_JS_EXTS = new Set(['.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.rs', '.kt', '.kts', '.gradle']);
 const CODE_SLOP_PY_EXTS = new Set(['.py', '.pyi']);
+// Extensions worth scanning for leaked credentials when the secrets pass is on:
+// config and key material lives here, not in source extensions. These files are
+// collected for the sentinel pass only; dependency extraction ignores them.
+const SECRET_FILE_EXTS = new Set(['.yaml', '.yml', '.json', '.pem', '.key']);
 const SUPPORTED_MANIFESTS = new Set([
   'package.json', 'requirements.txt', 'pyproject.toml', 'setup.cfg',
   'pipfile', 'setup.py', 'cargo.toml', 'constraints.txt',
@@ -150,7 +154,7 @@ async function getFilesRecursively(dir, fileList = [], dirNames = null, rootDir 
         }
         await getFilesRecursively(fullPath, fileList, dirNames, rootDir, errors, includeEnvFiles, localNodeModules);
       } else if (entry.isFile()) {
-        if (isSupportedFile(entry.name) || (includeEnvFiles && lowerName.startsWith('.env'))) {
+        if (isSupportedFile(entry.name) || (includeEnvFiles && (lowerName.startsWith('.env') || SECRET_FILE_EXTS.has(path.extname(lowerName))))) {
           fileList.push(fullPath);
         }
       }
@@ -227,7 +231,7 @@ async function loadPathAliases(targetDir) {
 async function loadRcConfig(targetDir) {
   try {
     const raw = await fs.readFile(path.join(targetDir, '.slopdepsrc.json'), 'utf-8');
-    const rc = JSON.parse(raw);
+    const rc = JSON.parse(raw.replace(/^\uFEFF/, ''));
     if (rc.builtins?.npm) extendBuiltins('npm', rc.builtins.npm);
     if (rc.builtins?.pypi) extendBuiltins('pypi', rc.builtins.pypi);
     if (rc.popular?.npm) addPopularEntries('npm', rc.popular.npm);
@@ -246,9 +250,17 @@ async function loadRcConfig(targetDir) {
 async function loadSentinelProfile(targetDir) {
   try {
     const raw = await fs.readFile(path.join(targetDir, '.slopdepsrc.json'), 'utf-8');
-    const rc = JSON.parse(raw);
+    const rc = JSON.parse(raw.replace(/^\uFEFF/, ''));
     if (!rc?.scan) return null;
-    return { scan: { codeSlop: rc.scan.codeSlop === true, secrets: rc.scan.secrets === true } };
+    // Preserve tri-state for secrets: absent means "use the default (on)", an explicit
+    // boolean is honoured as written. Collapsing absent to false was why secret
+    // scanning never ran unless a profile explicitly enabled it.
+    return {
+      scan: {
+        codeSlop: rc.scan.codeSlop === true,
+        ...(typeof rc.scan.secrets === 'boolean' ? { secrets: rc.scan.secrets } : {})
+      }
+    };
   } catch {
     return null;
   }
@@ -340,18 +352,28 @@ export async function scanDirectory(targetDir = process.cwd(), options = {}) {
   const sentinelRc = rc ?? (options.loadSentinelProfile === true ? await loadSentinelProfile(targetDir) : null);
   const privateScopes = await loadPrivateScopes(targetDir, rc);
 
-  // Sentinel modules (code slop / secrets) are opt-in via the profile saved by
-  // `slop-deps init` in .slopdepsrc.json. Default remains dependencies-only.
-  const sentinelScan = (sentinelRc?.scan && (sentinelRc.scan.codeSlop === true || sentinelRc.scan.secrets === true))
-    ? { codeSlop: sentinelRc.scan.codeSlop === true, secrets: sentinelRc.scan.secrets === true }
-    : null;
+  // Sentinel modules: secrets run BY DEFAULT — a credential scanner that stays off
+  // until a flag is found is a false promise, and leaked keys are the highest-
+  // severity finding this tool makes. Code slop stays opt-in (TODO noise in every
+  // repo). An explicit `secrets: false` in .slopdepsrc.json, or --no-secrets, opts out.
+  // Test fixtures and documentation examples deliberately contain fake imports,
+  // dummy keys and test certificates. Marking a path keeps the finding but lets the
+  // verdict be downgraded instead of failing the gate: a repo must not be
+  // un-scannable because its own fixtures are fake. Path shape, not a name list.
+  const FIXTURE_PATH_RE = /(?:^|\/)(?:tests?|__tests__|spec|e2e|fixtures?|testdata|test_data|mocks?|docs(?:_src)?|examples?)\/|(?:^|\/)[^\/]*\.(?:test|spec)\.[^\/]+$|(?:^|\/)test_[^\/]+\.py$|(?:^|\/)[^\/]+_test\.py$/;
+  const isFixturePath = (p) => FIXTURE_PATH_RE.test(String(p || '').replace(/\\/g, '/').toLowerCase());
+
+  const sentinelScan = {
+    codeSlop: sentinelRc?.scan?.codeSlop === true,
+    secrets: options.secretsEnabled !== false && sentinelRc?.scan?.secrets !== false
+  };
   const scanDeps = rc?.scan?.dependencies !== false;
 
   const dirNames = new Set();
   const traversalErrors = [];
   const scanWarnings = [];
   const localNodeModules = new Set();
-  const allFiles = await getFilesRecursively(targetDir, [], dirNames, targetDir, traversalErrors, sentinelScan?.secrets === true, localNodeModules);
+  const allFiles = await getFilesRecursively(targetDir, [], dirNames, targetDir, traversalErrors, sentinelScan.secrets === true, localNodeModules);
   // --staged: a file can be in the index and gone from the worktree (git rm
   // --cached, or staged then deleted). Enumeration walked the disk, so those
   // files were never scanned at all and a hallucinated import passed the gate.
@@ -450,6 +472,10 @@ export async function scanDirectory(targetDir = process.cwd(), options = {}) {
   };
 
   const packageReferences = [];
+  // Plugin versions declared anywhere in the tree (root apply-false, settings
+  // pluginManagement, version catalogs), used to resolve versionless submodule
+  // plugin declarations instead of warning on every one.
+  const gradlePluginVersions = new Map();
 
   const safeReadFile = async (filePath) => {
     try {
@@ -876,6 +902,30 @@ export async function scanDirectory(targetDir = process.cwd(), options = {}) {
       if (content !== null) {
         const rel = path.relative(targetDir, file);
         packageReferences.push(...extractLibsVersionsToml(content, rel));
+        // Capture [plugins] versions (including version.ref targets) so a versionless
+        // submodule id() can be resolved against the catalog instead of warned on.
+        {
+          let catSection = '';
+          const catVersions = new Map();
+          const catPlugins = [];
+          for (const rawLine of content.split(/\r?\n/)) {
+            const t = rawLine.split('#')[0].trim();
+            const sec = t.match(/^\[([^\]]+)\]/);
+            if (sec) { catSection = sec[1].trim().toLowerCase(); continue; }
+            if (catSection === 'versions') {
+              const vm = t.match(/^([A-Za-z0-9_.-]+)\s*=\s*['"]([^'"]+)['"]/);
+              if (vm) catVersions.set(vm[1], vm[2]);
+            } else if (catSection === 'plugins') {
+              const idM = t.match(/\bid\s*=\s*['"]([^'"]+)['"]/);
+              const vM = t.match(/\bversion\s*=\s*['"]([^'"]+)['"]/);
+              const refM = t.match(/\bversion\.ref\s*=\s*['"]([^'"]+)['"]/);
+              if (idM) catPlugins.push({ id: idM[1], version: vM ? vM[1] : (refM ? catVersions.get(refM[1]) : undefined) });
+            }
+          }
+          for (const cp of catPlugins) {
+            if (cp.version && !gradlePluginVersions.has(cp.id)) gradlePluginVersions.set(cp.id, cp.version);
+          }
+        }
       }
       continue;
     }
@@ -919,9 +969,9 @@ export async function scanDirectory(targetDir = process.cwd(), options = {}) {
     }
   }
 
-  // Sentinel pass: code-slop and secret scanning (profile-gated, purely local).
+  // Sentinel pass: secret scanning (default on) and code slop (opt-in via profile).
   const sentinelFindings = [];
-  if (sentinelScan) {
+  if (sentinelScan.codeSlop || sentinelScan.secrets) {
     for (const file of allFiles) {
       const isStaged = !stagedFilter || stagedFilter.has(stageKey(file));
       if (!isStaged) continue;
@@ -935,12 +985,83 @@ export async function scanDirectory(targetDir = process.cwd(), options = {}) {
       if (isSlopTarget) sentinelFindings.push(...extractCodeSlop(content, rel));
     }
   }
+  // Same fixture policy as package refs: a test certificate, a docs example key, or
+  // spec test-vector URL under a test/docs path is deliberately fake material, so it
+  // stays visible as a warning instead of failing the whole repository's gate.
+  for (const f of sentinelFindings) {
+    if (f.risk === 'CRITICAL' && isFixturePath(f.file)) {
+      f.risk = 'WARN';
+      f.status = 'FIXTURE';
+      f.message = `${f.message} (under a test/fixture/docs path; not treated as a gate failure)`;
+    }
+  }
+
+  // Gradle versionless-plugin resolution. A submodule that declares
+  // `id("com.android.library")` without a version is normally resolved from the
+  // root build file (`apply false`), settings pluginManagement, or the version
+  // catalog — warning on every one of those (the old behaviour) makes a clean
+  // multi-module Android build look broken. Resolve what we can; demote the rest
+  // to INFO so default output stays clean (--verbose lists them, JSON keeps them).
+  for (const ref of packageReferences) {
+    if (ref.isPlugin && ref.ecosystem === 'maven' && ref.pluginId && ref.version
+      && !gradlePluginVersions.has(ref.pluginId)) {
+      gradlePluginVersions.set(ref.pluginId, ref.version);
+    }
+  }
+  // Some plugin ids share ONE artifact: com.android.application and
+  // com.android.library are both provided by the Android Gradle Plugin, and the
+  // org.jetbrains.kotlin.* ids by kotlin-gradle-plugin. Declaring the artifact
+  // once at the root makes its sibling ids resolvable, so inherit the version by
+  // family prefix (first two segments) when that prefix declares exactly one
+  // version anywhere in the tree. A prefix with two different versions is
+  // ambiguous and never inherits.
+  const pluginFamilyVersions = new Map();
+  for (const [pid, ver] of gradlePluginVersions) {
+    const parts = pid.split('.');
+    if (parts.length < 3) continue;
+    const family = `${parts[0]}.${parts[1]}`;
+    if (!pluginFamilyVersions.has(family)) pluginFamilyVersions.set(family, new Set());
+    pluginFamilyVersions.get(family).add(ver);
+  }
+  for (const ref of packageReferences) {
+    if (ref.ecosystem !== 'gradle-plugin') continue;
+    const pluginId = ref.pluginId || ref.name;
+    // Convention plugin defined in this tree (build-logic/buildSrc script plugin):
+    // a local file, not a registry dependency at all.
+    if ((ref.localPluginPaths || []).some(p => existsSync(path.join(targetDir, p)))) {
+      ref._drop = true;
+      continue;
+    }
+    let resolvedVersion = gradlePluginVersions.get(pluginId);
+    if (!resolvedVersion) {
+      const parts = pluginId.split('.');
+      if (parts.length >= 3) {
+        const familyVersions = pluginFamilyVersions.get(`${parts[0]}.${parts[1]}`);
+        if (familyVersions && familyVersions.size === 1) resolvedVersion = [...familyVersions][0];
+      }
+    }
+    if (resolvedVersion) {
+      // Resolved: probe it like any versioned plugin declaration.
+      ref.name = `${pluginId}:${pluginId}.gradle.plugin`;
+      ref.ecosystem = 'maven';
+      ref.version = resolvedVersion;
+      delete ref.status;
+      delete ref.risk;
+      delete ref.exists;
+      delete ref.localPluginPaths;
+      delete ref.message;
+    } else {
+      ref.risk = 'INFO';
+      ref.message = `Gradle plugin '${pluginId}' declared without a version and none was found in the root build file, settings pluginManagement, or the version catalog; not probed. Pass --verbose to list these.`;
+    }
+  }
 
   // Filter builtins/local modules and group occurrences by package key
   // (ecosystem:name). Every occurrence becomes its own finding; the registry is
   // still probed once per package.
   const refsByKey = new Map();
   for (const ref of packageReferences) {
+    if (ref._drop) continue;
     // #[path = "..."] mod refs (F-14) arrive pre-flagged as UNKNOWN, but their
     // target file may well exist in the scanned tree — resolve before the
     // unknown-warning bucket: an existing target means a purely local module.
@@ -971,11 +1092,17 @@ export async function scanDirectory(targetDir = process.cwd(), options = {}) {
     // Python local tree check
     if (ref.ecosystem === 'pypi') {
       const lower = ref.name.toLowerCase();
-      const isLocalInFileDir = ref.file ? (
-        existsSync(path.resolve(targetDir, path.dirname(ref.file), ref.name)) ||
-        existsSync(path.resolve(targetDir, path.dirname(ref.file), `${ref.name}.py`)) ||
-        existsSync(path.resolve(targetDir, path.dirname(ref.file), `${ref.name}.pyi`))
-      ) : false;
+      // Local module resolution: the importer's own directory, the scanned root, and
+      // the conventional source roots (src-layout, lib/, scripts/) — the places
+      // Python setups actually put on sys.path. A module file in an arbitrary other
+      // subtree does NOT whitelist repo-wide (see isScopedLocal below); only these
+      // roots count, checked on disk against the real tree.
+      const pyLocalRoots = [path.dirname(ref.file || '.'), '.', 'src', 'lib', 'scripts'];
+      const isLocalInFileDir = ref.file ? pyLocalRoots.some((root) => {
+        const base = path.resolve(targetDir, root, ref.name);
+        return existsSync(base) || existsSync(`${base}.py`) || existsSync(`${base}.pyi`)
+          || existsSync(path.join(base, '__init__.py'));
+      }) : false;
       // #33: a module FILE defined in some other subtree no longer whitelists
       // this import. File-scoped modules resolve only when the importer sits
       // in the defining directory tree (either direction); package dirs,
@@ -1064,17 +1191,18 @@ export async function scanDirectory(targetDir = process.cwd(), options = {}) {
       }
     }
 
-    const key = `${ref.ecosystem}:${ref.name.toLowerCase()}`;
+    // Type-only imports resolve through `@types/<name>`, a different registry
+    // question than the runtime package of the same spelling — group them
+    // separately so `import type ... from 'x'` never inherits (or contaminates)
+    // the verdict of a runtime `import ... from 'x'`.
+    const key = `${ref.ecosystem}:${ref.name.toLowerCase()}${ref.typeOnly && ref.ecosystem === 'npm' ? '|type' : ''}`;
     // Test fixtures deliberately import unresolvable names to exercise error
     // paths (`import non_existent  # noqa`, a fake package.json dep under
     // tests/). Marking the ref keeps the finding but lets the verdict be
     // downgraded instead of failing the gate: a repo must not be un-scannable
     // because its own fixtures are fake. The marker is a path shape, not a list.
-    if (ref.file) {
-      const normFile = String(ref.file).replace(/\\/g, '/').toLowerCase();
-      if (/(?:^|\/)(?:tests?|__tests__|spec|fixtures?|testdata|test_data)\//.test(normFile)) {
-        ref.fixturePath = true;
-      }
+    if (ref.file && isFixturePath(ref.file)) {
+      ref.fixturePath = true;
     }
     if (!refsByKey.has(key)) refsByKey.set(key, []);
     refsByKey.get(key).push(ref);
@@ -1119,6 +1247,23 @@ export async function scanDirectory(targetDir = process.cwd(), options = {}) {
               verifiedVia: 'private_scope',
               message: `Private enterprise scope '${scope}' (configured via .npmrc / .slopdepsrc.json).`
             };
+          }
+        }
+        // A type-only import whose runtime name has no package can still be
+        // legitimate when its `@types/<name>` declarations package is known:
+        // answer from the same corpus/cache the runtime path uses.
+        if (target.typeOnly && target.ecosystem === 'npm') {
+          const typesName = npmTypesPackageName(target.name);
+          if (typesName) {
+            const cachedTypes = await cacheGet(`npm:v2:${typesName.toLowerCase()}`);
+            if (cachedTypes) {
+              const verdict = applyNpmPlaceholderSignal(cachedTypes);
+              if (verdict.exists) {
+                return { ...target, ...verdict, name: target.name, cached: true, message: `Type-only import; declarations are provided by '${typesName}'.` };
+              }
+            } else if (isPopularPackage(typesName, 'npm')) {
+              return { ...target, status: 'VERIFIED', risk: 'CLEAN', exists: true, verifiedVia: 'corpus', message: `Type-only import; declarations are provided by '${typesName}' (bundled corpus).` };
+            }
           }
         }
         if (isPopularPackage(target.name, target.ecosystem) ||
@@ -1175,6 +1320,19 @@ export async function scanDirectory(targetDir = process.cwd(), options = {}) {
         let check;
         if (target.ecosystem === 'npm') {
           check = await checkNpmPackage(target.name);
+          // `import type ... from 'x'` where `x` has no runtime package: the
+          // specifier may still be legitimate via `@types/x`. Only a missing
+          // runtime package can be rescued this way — an existing-but-risky
+          // verdict stands, and a missing types package changes nothing.
+          if (target.typeOnly && check.exists === false) {
+            const typesName = npmTypesPackageName(target.name);
+            if (typesName) {
+              const typesCheck = await checkNpmPackage(typesName);
+              if (typesCheck.exists) {
+                check = { ...typesCheck, name: target.name, message: `Type-only import: no runtime package '${target.name}' on npm, but '${typesName}' provides its declarations.` };
+              }
+            }
+          }
         } else if (target.ecosystem === 'cargo') {
           check = await checkRustPackage(target.name);
         } else if (target.ecosystem === 'maven') {
@@ -1204,7 +1362,7 @@ export async function scanDirectory(targetDir = process.cwd(), options = {}) {
       // whole repository. Keep the finding (a human can still see it) but demote
       // CRITICAL to an unreachable-package warning, so exit stays 0 unless real
       // source imports a hallucinated name.
-      if (ref.fixturePath && occurrence.exists === false && occurrence.risk === 'CRITICAL') {
+      if (ref.fixturePath && (occurrence.risk === 'CRITICAL' || occurrence.risk === 'HIGH')) {
         occurrence.risk = 'WARN';
         occurrence.status = 'FIXTURE';
         occurrence.message = `${occurrence.message} (declared under a test/fixture path; not treated as a gate failure)`;
@@ -1276,7 +1434,7 @@ export async function scanDirectory(targetDir = process.cwd(), options = {}) {
       suspicious: sortedFindings.filter(f => f.risk === 'HIGH').length,
       warn: sortedFindings.filter(f => f.risk === 'WARN').length,
       clean: sortedFindings.filter(f => f.risk === 'CLEAN').length,
-      unknown: sortedFindings.filter(f => !f.dynamic && (f.exists === null || f.status === 'UNKNOWN' || f.status === 'NETWORK_ERROR')).length,
+      unknown: sortedFindings.filter(f => !f.dynamic && f.risk !== 'INFO' && (f.exists === null || f.status === 'UNKNOWN' || f.status === 'NETWORK_ERROR')).length,
       exists: sortedFindings.filter(f => f.exists === true).length,
       // `notExists` drives the exit-1 gate, so it must count only findings that
       // are genuinely blocking. A fixture-demoted finding has exists === false but

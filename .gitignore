@@ -15,3 +15,7 @@ site/**/dist/
 .idea/
 .vscode/
 .aistudio/
+
+# Generated scan artifacts — never commit these
+SYSTEM.md
+*.tgz

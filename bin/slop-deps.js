@@ -43,6 +43,10 @@ OPTIONS:
   --sarif             Output SARIF 2.1.0 for GitHub code scanning
   --strict            Exit 2 on suspicious/unverifiable findings (a confirmed
                       hallucination still exits 1 — code 1 always wins)
+  --verbose           Also list informational notices (unresolved versionless
+                      Gradle plugins) that are hidden by default
+  --no-secrets        Disable the leaked-credential scan (on by default;
+                      opt out per-repo with "secrets": false in .slopdepsrc.json)
   -v, --version       Display version number
   -h, --help          Display this help message
 
@@ -90,7 +94,7 @@ if (args[0] !== 'init' && args[0] !== 'check') {
     } else if (arg.startsWith('-d=')) {
       targetDir = path.resolve(process.cwd(), arg.slice(3));
       explicitDir = true;
-    } else if (['--json', '--strict', '--sarif', '--staged', '--offline', '--private', '--trust-config', '--clear-cache', '--update-corpus', '--fix'].includes(arg)) {
+    } else if (['--json', '--strict', '--sarif', '--staged', '--offline', '--private', '--trust-config', '--verbose', '--no-secrets', '--clear-cache', '--update-corpus', '--fix'].includes(arg)) {
       // Valid flags
     } else if (!arg.startsWith('-')) {
       targetDir = path.resolve(process.cwd(), arg);
@@ -326,9 +330,12 @@ exit 0
       } else if (checkResult.exists === false) {
         console.log(`  \x1b[31m✖ CRITICAL\x1b[0m  \x1b[1m${checkResult.name}\x1b[0m (${eco})`);
         console.log(`              ${checkResult.message}\n`);
+      } else if (isSuspicious) {
+        console.log(`  \x1b[33m▲ SUSPICIOUS\x1b[0m \x1b[1m${checkResult.name}\x1b[0m (${eco})`);
+        console.log(`              ${checkResult.message}\n`);
       } else {
         console.log(`  \x1b[32m✔ VERIFIED\x1b[0m  \x1b[1m${checkResult.name}\x1b[0m (${eco}) exists on registry.`);
-        if (isSuspicious || checkResult.risk === 'WARN' || looksLikeLookalike) {
+        if (checkResult.risk === 'WARN' || looksLikeLookalike) {
           console.log(`  \x1b[33m▲ RISK\x1b[0m      ${checkResult.message}`);
         }
         console.log('');
@@ -376,8 +383,8 @@ exit 0
   let result;
   try {
     result = isStaged
-      ? await scanStagedFiles(targetDir, { offline: isOffline, allowConfig: args.includes('--trust-config'), loadSentinelProfile: true })
-      : await scanDirectory(targetDir, { offline: isOffline, allowConfig: args.includes('--trust-config'), loadSentinelProfile: true });
+      ? await scanStagedFiles(targetDir, { offline: isOffline, allowConfig: args.includes('--trust-config'), loadSentinelProfile: true, secretsEnabled: !args.includes('--no-secrets') })
+      : await scanDirectory(targetDir, { offline: isOffline, allowConfig: args.includes('--trust-config'), loadSentinelProfile: true, secretsEnabled: !args.includes('--no-secrets') });
   } catch (err) {
     if (!isJson && !isSarif) {
       process.stdout.write('\x1b[2K\r');
@@ -395,7 +402,7 @@ exit 0
   } else if (isJson) {
     console.log(JSON.stringify({ findings, stats, ...(result.staged ? { staged: true, stagedFileCount: result.stagedFileCount } : {}) }, null, 2));
   } else {
-    printResults(findings, stats);
+    printResults(findings, stats, { verbose: args.includes('--verbose') });
   }
 
   // AI Agent & User Warning Condition: Blocked packages update SYSTEM.md and alert user

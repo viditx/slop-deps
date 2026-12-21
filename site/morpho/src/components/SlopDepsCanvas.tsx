@@ -19,7 +19,7 @@ import {
 
 const CORE_PARTICLE_COUNT = 2400;
 const BOUNCER_PARTICLE_COUNT = 902;
-const SNOWFLAKE_COUNT = 96;
+const SNOWFLAKE_COUNT = 120;
 const INTRO_SEEN_SESSION_KEY = 'slop_deps_intro_seen';
 
 const MONO_CORE_COLOR = '#F5F5F0';
@@ -42,18 +42,18 @@ interface SnowFlake {
 function createSnowflakes(width: number, height: number): SnowFlake[] {
   const flakes: SnowFlake[] = [];
   for (let i = 0; i < SNOWFLAKE_COUNT; i++) {
-    const isHero = i < 20;
-    const isMid = !isHero && i < 52;
+    const isHero = i < 28;
+    const isMid = !isHero && i < 68;
     const size = isHero ? 3 : isMid ? 2 : 1.5;
     flakes.push({
       x: Math.random() * width,
       y: Math.random() * height,
-      vy: isHero ? 0.85 + Math.random() * 0.45 : isMid ? 0.55 + Math.random() * 0.35 : 0.32 + Math.random() * 0.28,
-      swayAmp: isHero ? 0.55 : isMid ? 0.38 : 0.22,
-      swaySpeed: 0.015 + Math.random() * 0.02,
+      vy: isHero ? 0.9 + Math.random() * 0.45 : isMid ? 0.58 + Math.random() * 0.35 : 0.35 + Math.random() * 0.28,
+      swayAmp: isHero ? 0.58 : isMid ? 0.4 : 0.24,
+      swaySpeed: 0.016 + Math.random() * 0.02,
       phase: Math.random() * Math.PI * 2,
       size,
-      alpha: isHero ? 0.65 + Math.random() * 0.25 : isMid ? 0.42 + Math.random() * 0.25 : 0.25 + Math.random() * 0.22,
+      alpha: isHero ? 0.72 + Math.random() * 0.22 : isMid ? 0.48 + Math.random() * 0.24 : 0.3 + Math.random() * 0.22,
       isCross: isHero && i % 2 === 0,
     });
   }
@@ -767,11 +767,21 @@ export function SlopDepsCanvas() {
     };
 
     const handleResize = () => {
+      const prevW = Math.max(1, width);
+      const prevH = Math.max(1, height);
       configureViewport();
       rebuildAfterFontsLoaded();
+      const sx = width / prevW;
+      const sy = height / prevH;
+      for (let i = 0; i < particles.length; i++) {
+        if (particles[i].role === 'bouncer') {
+          particles[i].x *= sx;
+          particles[i].y *= sy;
+        }
+      }
       for (let i = 0; i < snowflakes.length; i++) {
-        if (snowflakes[i].x > width) snowflakes[i].x = Math.random() * width;
-        if (snowflakes[i].y > height) snowflakes[i].y = Math.random() * height;
+        snowflakes[i].x *= sx;
+        snowflakes[i].y *= sy;
       }
     };
 
@@ -1258,22 +1268,20 @@ export function SlopDepsCanvas() {
             </span>
           </button>
 
-          {/* Minimal Roadmap Strip (No dates) */}
+          {/* Concise release & ecosystem spec strip */}
           <div
             data-testid="roadmap-strip"
-            className="mt-4 sm:mt-5 w-full max-w-[480px] border border-[#F5F5F0]/20 bg-[#080A0F]/85 px-3 py-1.5 sm:px-4 sm:py-2 flex flex-wrap items-center justify-center gap-x-3 sm:gap-x-4 gap-y-1 font-terminal text-[11px] sm:text-xs text-[#F5F5F0]/65"
+            className="mt-3.5 sm:mt-4 flex flex-wrap items-center justify-center gap-x-2.5 sm:gap-x-3 gap-y-1 font-terminal text-[11px] sm:text-xs text-[#F5F5F0]/60"
           >
-            <span className="text-[#F5F5F0] font-bold">
-              Alpha (now): CLI + drop-box demo
+            <span className="text-[#F5F5F0]/90 font-bold">v0.0.8.1</span>
+            <span className="text-[#F5F5F0]/35" aria-hidden="true">
+              ·
             </span>
-            <span className="text-[#F5F5F0]/60" aria-hidden="true">
-              /
+            <span>npm · PyPI · crates.io · Maven</span>
+            <span className="text-[#F5F5F0]/35" aria-hidden="true">
+              ·
             </span>
-            <span>Beta: autonomous mode (coming)</span>
-            <span className="text-[#F5F5F0]/60" aria-hidden="true">
-              /
-            </span>
-            <span>Release: coming</span>
+            <span>zero runtime deps</span>
           </div>
         </section>
 

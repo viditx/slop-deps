@@ -260,32 +260,32 @@ export function TopPixelBar({ visible, docked, customImageSrc }: TopPixelBarProp
 
       <header
         data-testid="top-pixel-bar"
-        className={`fixed top-0 inset-x-0 z-30 flex items-center justify-between px-3.5 sm:px-6 md:px-10 py-2.5 sm:py-5 transition-all duration-300 pointer-events-none ${
+        className={`fixed top-0 inset-x-0 z-30 flex items-center justify-between gap-2 px-2.5 sm:px-6 md:px-10 py-2.5 sm:py-5 transition-[opacity,transform] duration-250 ease-[cubic-bezier(0.23,1,0.32,1)] pointer-events-none ${
           visible
             ? 'opacity-100 translate-y-0'
             : 'opacity-0 -translate-y-3'
         }`}
       >
         {/* Top-left Logo / Alpha Badge Area */}
-        <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0 whitespace-nowrap pointer-events-auto">
+        <div className="flex items-center gap-1 sm:gap-2.5 shrink-0 whitespace-nowrap pointer-events-auto">
           <span
             data-testid="brand-wordmark"
-            className="font-pixel text-[11px] sm:text-xs md:text-sm uppercase tracking-[0.1em] text-[#F5F5F0]/90 whitespace-nowrap select-none opacity-0 pointer-events-none"
+            className="font-pixel text-[9px] sm:text-xs md:text-sm uppercase tracking-[0.06em] sm:tracking-[0.1em] text-[#F5F5F0]/90 whitespace-nowrap select-none opacity-0 pointer-events-none"
           >
             slop-deps
           </span>
           <span
             data-testid="alpha-badge"
-            className={`px-1 sm:px-1.5 py-0.5 border border-[#F5F5F0]/40 bg-[#080A0F] font-pixel text-[8px] sm:text-[9px] uppercase tracking-[0.08em] text-[#F5F5F0] whitespace-nowrap select-none transition-opacity duration-300 ${
+            className={`px-1 sm:px-1.5 py-0.5 border border-[#F5F5F0]/40 bg-[#080A0F] font-pixel text-[7px] sm:text-[9px] uppercase tracking-[0.06em] sm:tracking-[0.08em] text-[#F5F5F0]/85 whitespace-nowrap select-none transition-opacity duration-250 ${
               docked ? 'opacity-100' : 'opacity-0 pointer-events-none'
             }`}
           >
-            alpha
+            v0.0.8.1
           </span>
         </div>
 
         {/* Right Cluster: About + GitHub Octocat + Download */}
-        <div className="flex items-center justify-end gap-1.5 sm:gap-2.5 shrink-0 pointer-events-auto">
+        <div className="flex items-center justify-end gap-1 sm:gap-2.5 shrink-0 pointer-events-auto">
           {/* About Me Pill (responsive text: 'about' on mobile, 'about me' on sm+) */}
           <button
             ref={aboutBtnRef}
@@ -293,14 +293,14 @@ export function TopPixelBar({ visible, docked, customImageSrc }: TopPixelBarProp
             data-testid="about-me-pill"
             aria-expanded={isAboutActive}
             onClick={toggleAbout}
-            className={`group relative inline-flex items-center p-[2px] pixel-pill-clip pixel-btn-anim cursor-pointer whitespace-nowrap shrink-0 min-h-[36px] sm:min-h-0 ${
+            className={`group relative inline-flex items-center p-[2px] pixel-pill-clip pixel-btn-anim cursor-pointer whitespace-nowrap shrink-0 min-h-[34px] sm:min-h-0 focus-visible:outline-2 focus-visible:outline-[#F5F5F0] focus-visible:outline-offset-2 ${
               isAboutActive
                 ? 'bg-[#F5F5F0]'
                 : 'bg-[#F5F5F0]/55 hover:bg-[#F5F5F0]'
             }`}
           >
             <span
-              className={`pixel-btn-sheen inline-flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-4 py-1.5 sm:py-2 font-pixel text-[10px] sm:text-xs uppercase tracking-[0.08em] pixel-pill-clip transition-colors duration-150 ${
+              className={`pixel-btn-sheen inline-flex items-center gap-1 sm:gap-2 px-2 sm:px-4 py-1.5 sm:py-2 font-pixel text-[9px] sm:text-xs uppercase tracking-[0.06em] sm:tracking-[0.08em] pixel-pill-clip transition-colors duration-150 ${
                 isAboutActive
                   ? 'bg-[#121621] text-[#F5F5F0]'
                   : 'bg-[#080A0F] text-[#F5F5F0]'
@@ -323,9 +323,9 @@ export function TopPixelBar({ visible, docked, customImageSrc }: TopPixelBarProp
             href="feedback.html"
             data-testid="pixel-feedback-btn"
             title="Rate slop-deps and share feedback"
-            className="group relative inline-flex items-center p-[2px] bg-[#F5F5F0]/55 hover:bg-[#F5F5F0] pixel-pill-clip pixel-btn-anim cursor-pointer whitespace-nowrap shrink-0 min-h-[36px] sm:min-h-0"
+            className="group relative inline-flex items-center p-[2px] bg-[#F5F5F0]/55 hover:bg-[#F5F5F0] pixel-pill-clip pixel-btn-anim cursor-pointer whitespace-nowrap shrink-0 min-h-[34px] sm:min-h-0 focus-visible:outline-2 focus-visible:outline-[#F5F5F0] focus-visible:outline-offset-2"
           >
-            <span className="pixel-btn-sheen inline-flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3 py-1.5 sm:py-2 font-pixel text-[10px] sm:text-xs uppercase tracking-[0.08em] pixel-pill-clip transition-colors duration-150 bg-[#080A0F] text-[#F5F5F0]">
+            <span className="pixel-btn-sheen inline-flex items-center gap-1 sm:gap-2 px-2 sm:px-3 py-1.5 sm:py-2 font-pixel text-[9px] sm:text-xs uppercase tracking-[0.06em] sm:tracking-[0.08em] pixel-pill-clip transition-colors duration-150 bg-[#080A0F] text-[#F5F5F0]">
               <span className="w-1.5 h-1.5 rounded-full bg-[#F5F5F0] animate-pulse"></span>
               <span className="hidden sm:inline">feedback</span>
               <span className="sm:hidden">rate</span>
@@ -339,7 +339,7 @@ export function TopPixelBar({ visible, docked, customImageSrc }: TopPixelBarProp
             rel="noreferrer"
             data-testid="top-right-image-slot"
             title="GitHub Repository"
-            className="group relative p-[2px] bg-[#F5F5F0]/55 hover:bg-[#F5F5F0] pixel-pill-clip pixel-btn-anim shrink-0 cursor-pointer block min-h-[36px] min-w-[36px] sm:min-h-0 sm:min-w-0"
+            className="group relative p-[2px] bg-[#F5F5F0]/55 hover:bg-[#F5F5F0] pixel-pill-clip shrink-0 cursor-pointer block min-h-[32px] min-w-[32px] sm:min-h-0 sm:min-w-0 transition-[transform,background-color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:-translate-y-0.5 active:translate-y-[1px] focus-visible:outline-2 focus-visible:outline-[#F5F5F0] focus-visible:outline-offset-2"
           >
             <div className="pixel-btn-sheen w-7 h-7 sm:w-9 sm:h-9 bg-[#080A0F] pixel-pill-clip flex items-center justify-center overflow-hidden text-[#F5F5F0]/80">
               {customImageSrc ? (
@@ -347,10 +347,10 @@ export function TopPixelBar({ visible, docked, customImageSrc }: TopPixelBarProp
                   src={customImageSrc}
                   alt="GitHub Octocat"
                   referrerPolicy="no-referrer"
-                  className="w-full h-full object-cover [image-rendering:pixelated] group-hover:scale-110 transition-transform duration-150"
+                  className="w-full h-full object-cover [image-rendering:pixelated]"
                 />
               ) : (
-                <PixelImageFrameIcon className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-[#F5F5F0]/80 group-hover:scale-110 transition-transform duration-150" />
+                <PixelImageFrameIcon className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-[#F5F5F0]/80 transition-transform duration-150" />
               )}
             </div>
           </a>
@@ -368,9 +368,9 @@ export function TopPixelBar({ visible, docked, customImageSrc }: TopPixelBarProp
                 toggleDownload();
               }
             }}
-            className="group relative inline-flex items-center p-[2px] bg-[#F5F5F0] hover:bg-white pixel-pill-clip pixel-btn-anim cursor-pointer whitespace-nowrap shrink-0 min-h-[36px] sm:min-h-0"
+            className="group relative inline-flex items-center p-[2px] bg-[#F5F5F0] hover:bg-white pixel-pill-clip pixel-btn-anim cursor-pointer whitespace-nowrap shrink-0 min-h-[34px] sm:min-h-0 focus-visible:outline-2 focus-visible:outline-[#F5F5F0] focus-visible:outline-offset-2"
           >
-            <span className="pixel-btn-sheen-dark inline-flex items-center gap-1.5 sm:gap-2 px-2.5 py-1.5 sm:px-4 sm:py-2 bg-[#F5F5F0] group-hover:bg-white text-[#040507] font-pixel text-[10px] sm:text-xs font-bold uppercase tracking-[0.06em] pixel-pill-clip">
+            <span className="pixel-btn-sheen-dark inline-flex items-center gap-1 sm:gap-2 px-2 py-1.5 sm:px-4 sm:py-2 bg-[#F5F5F0] group-hover:bg-white text-[#040507] font-pixel text-[9px] sm:text-xs font-bold uppercase tracking-[0.06em] pixel-pill-clip">
               <PixelDownloadIcon
                 className={`w-3.5 h-3.5 sm:w-4 sm:h-4 text-[#040507] transition-transform duration-150 ${
                   isDownloadActive
@@ -434,7 +434,7 @@ export function TopPixelBar({ visible, docked, customImageSrc }: TopPixelBarProp
               </button>
             </div>
             <p className="font-terminal text-xs leading-relaxed text-[#F5F5F0]/80 animate-context-item-in">
-              Creator of slop-deps, a zero-dependency supply-chain scanner catching AI-hallucinated and typosquatted packages across npm, PyPI, and crates.io before install.
+              Built slop-deps: a zero-dependency scanner checking imports and leaked keys across npm, PyPI, crates.io, and Maven/Gradle before install.
             </p>
           </div>
         </div>

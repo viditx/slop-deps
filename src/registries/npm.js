@@ -25,6 +25,21 @@ export function applyNpmPlaceholderSignal(verdict) {
   return { ...verdict, status: 'SUSPICIOUS', risk: 'HIGH', message: SECURITY_HOLDING_MESSAGE };
 }
 
+// TypeScript resolves `import type ... from '<name>'` through the
+// DefinitelyTyped publishing convention: unscoped `foo` -> `@types/foo`,
+// scoped `@org/foo` -> `@types/org__foo` (the slash becomes a double
+// underscore). A specifier with no runtime package can therefore still be a
+// legitimate type-only import when its declarations package exists.
+export function npmTypesPackageName(name) {
+  if (!name || name.startsWith('node:') || name.startsWith('@types/')) return null;
+  if (name.startsWith('@')) {
+    const slash = name.indexOf('/');
+    if (slash === -1) return null;
+    return `@types/${name.slice(1, slash)}__${name.slice(slash + 1)}`;
+  }
+  return `@types/${name}`;
+}
+
 export async function checkNpmPackage(pkgName) {
   if (CACHE.has(pkgName)) return CACHE.get(pkgName);
   if (IN_FLIGHT.has(pkgName)) return IN_FLIGHT.get(pkgName);

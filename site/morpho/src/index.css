@@ -1,7 +1,7 @@
 @import "tailwindcss";
 
 :root {
-  color-scheme: dark;
+  color-scheme: only dark;
 }
 
 /* Self-hosted fonts (I-2): no Google Fonts CDN call, works fully offline.

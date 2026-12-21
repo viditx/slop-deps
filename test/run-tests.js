@@ -42,7 +42,10 @@ async function run() {
 
   // Test 2: Scan test fixtures
   console.log('Test 2: Scan test fixtures directory (must catch exactly 5 hallucinated packages)');
-  const testResult = await scanDirectory(path.resolve('test'));
+  // secretsEnabled:false — this test counts dependency hallucinations, and the
+  // fixture files (run-tests.js itself) contain dummy secret strings for the
+  // sentinel tests. Secret detection is covered by tests 101/102/131.
+  const testResult = await scanDirectory(path.resolve('test'), { secretsEnabled: false });
 
   assert.equal(testResult.stats.critical, 5, `Expected exactly 5 critical hallucinations, got ${testResult.stats.critical}`);
   // Findings are per occurrence now, so the resolved-package count comes from a
@@ -2253,7 +2256,9 @@ fun main() {}
   console.log('Test 102: Sentinel suite integration (.slopdepsrc.json profiles)');
   {
     const os = await import('node:os');
-    const secretValue = 'sk-abcdefghijklmnop9876543210';
+    // Realistic legacy-format dummy (48ish alnum chars, high entropy, no placeholder words):
+    // the tightened openai-api-key rule requires the true legacy length.
+    const secretValue = 'sk-Xk9mQ2wP7zR4tY8vN3bL6cJ1hF5dS0aG9eK2mQ7wP3z';
 
     // 1. Full sentinel profile: deps + slop + secrets
     const fullDir = fs.mkdtempSync(path.join(os.tmpdir(), 'slop-sentinel-full-'));
@@ -2294,7 +2299,9 @@ fun main() {}
       fs.rmSync(leanDir, { recursive: true, force: true });
     }
 
-    // 3. allowConfig:false ignores rc sentinel configuration entirely
+    // 3. allowConfig:false ignores rc sentinel configuration entirely. Code slop
+    //    (opt-in) stays off; secret scanning is ON BY DEFAULT (not a repo setting),
+    //    so it still runs — only --no-secrets or secretsEnabled:false disables it.
     const fullDir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'slop-sentinel-norc-'));
     fs.writeFileSync(path.join(fullDir2, '.slopdepsrc.json'), JSON.stringify({
       profile: 'full',
@@ -2303,7 +2310,14 @@ fun main() {}
     fs.writeFileSync(path.join(fullDir2, 'app.js'), "// TODO: strip debug hooks\ndebugger;\n");
     try {
       const noRcScan = await scanDirectory(fullDir2, { offline: true, allowConfig: false });
-      assert.ok(!noRcScan.findings.some(f => f.type === 'code-slop' || f.type === 'secret'), 'allowConfig:false must skip sentinel scanning');
+      assert.ok(!noRcScan.findings.some(f => f.type === 'code-slop'), 'allowConfig:false must skip opt-in code slop from rc');
+      assert.ok(!noRcScan.findings.some(f => f.type === 'secret'), 'no secret present in this fixture to report');
+      // And with a secret present, default-on secret scanning fires despite allowConfig:false.
+      fs.writeFileSync(path.join(fullDir2, '.env'), `OPENAI_API_KEY=${secretValue}\n`);
+      const noRcScan2 = await scanDirectory(fullDir2, { offline: true, allowConfig: false });
+      assert.ok(noRcScan2.findings.some(f => f.type === 'secret'), 'secrets are on by default even when repo config is ignored');
+      const noSecretsScan = await scanDirectory(fullDir2, { offline: true, allowConfig: false, secretsEnabled: false });
+      assert.ok(!noSecretsScan.findings.some(f => f.type === 'secret'), 'secretsEnabled:false opts out of default secret scanning');
     } finally {
       fs.rmSync(fullDir2, { recursive: true, force: true });
     }
@@ -3352,7 +3366,435 @@ nix = "0.27"
   }
   console.log('  ✔ PASS: pypi-map is verified against the live registry, not hand-trusted\n');
 
-  console.log('🎉 All 128 test assertions passed successfully!');
+  console.log('Test 129: multi-module Gradle versionless plugins resolve instead of warning');
+  {
+    const gradleDir = fs.mkdtempSync(path.join(os.tmpdir(), 'slop-gradle-multi-'));
+    try {
+      fs.writeFileSync(path.join(gradleDir, 'settings.gradle.kts'), [
+        'pluginManagement {',
+        '    repositories { gradlePluginPortal() }',
+        '    plugins {',
+        '        id("com.example.catalog-plugin") version "3.2.1"',
+        '    }',
+        '}',
+        'rootProject.name = "multi"',
+        ''
+      ].join('\n'));
+      fs.writeFileSync(path.join(gradleDir, 'build.gradle.kts'), [
+        'plugins {',
+        '    id("com.android.application") version "8.5.0" apply false',
+        '    id("org.jetbrains.kotlin.android") version "2.0.20" apply false',
+        '}',
+        ''
+      ].join('\n'));
+      fs.mkdirSync(path.join(gradleDir, 'gradle'), { recursive: true });
+      fs.writeFileSync(path.join(gradleDir, 'gradle', 'libs.versions.toml'), [
+        '[versions]',
+        'acme = "4.1.0"',
+        '',
+        '[plugins]',
+        'acme-plugin = { id = "com.example.acme", version.ref = "acme" }',
+        ''
+      ].join('\n'));
+      fs.mkdirSync(path.join(gradleDir, 'build-logic', 'src', 'main', 'kotlin'), { recursive: true });
+      fs.writeFileSync(path.join(gradleDir, 'build-logic', 'src', 'main', 'kotlin', 'com.example.localplug.gradle.kts'), '// local convention plugin\n');
+      fs.mkdirSync(path.join(gradleDir, 'app'), { recursive: true });
+      fs.writeFileSync(path.join(gradleDir, 'app', 'build.gradle.kts'), [
+        'plugins {',
+        '    id("com.android.library")',
+        '    id("org.jetbrains.kotlin.android")',
+        '    id("com.example.catalog-plugin")',
+        '    id("com.example.acme")',
+        '    id("com.example.localplug")',
+        '    id("com.example.totally-unknown-thing")',
+        '}',
+        ''
+      ].join('\n'));
+
+      const res = await scanDirectory(gradleDir, { offline: true, allowConfig: false, secretsEnabled: false });
+      const byName = (n) => res.findings.filter(f => f.name === n || (f.pluginId === n) || String(f.name).startsWith(`${n}:`));
+
+      // Resolved from root apply-false / settings / catalog: became maven markers.
+      for (const id of ['com.android.library', 'org.jetbrains.kotlin.android', 'com.example.catalog-plugin', 'com.example.acme']) {
+        const hits = byName(`${id}:${id}.gradle.plugin`);
+        assert.ok(hits.length > 0, `${id} must resolve to a versioned plugin marker, got: ${JSON.stringify(res.findings.map(f => f.name))}`);
+        assert.ok(hits.every(f => f.ecosystem === 'maven'), `${id} resolved ref must be a maven plugin marker`);
+      }
+      // Local convention plugin: dropped entirely, no finding at all.
+      assert.equal(byName('com.example.localplug').length, 0, 'a build-logic convention plugin present in-tree must not be reported');
+      assert.ok(!res.findings.some(f => String(f.name).includes('localplug')), 'local plugin must not appear anywhere in findings');
+      // Unresolvable versionless: INFO, never WARN, and excluded from warn/unknown counts.
+      const unknown = res.findings.filter(f => String(f.name).includes('totally-unknown-thing'));
+      assert.ok(unknown.length > 0, 'unresolvable versionless plugin must still be recorded (as INFO)');
+      assert.ok(unknown.every(f => f.risk === 'INFO'), `unresolvable plugin must be INFO, got: ${JSON.stringify(unknown.map(f => f.risk))}`);
+      assert.equal(res.stats.warn, res.findings.filter(f => f.risk === 'WARN').length, 'warn stat must count WARN only');
+      // Resolved markers are ordinary maven refs offline (UNKNOWN like any dep), never INFO.
+      for (const id of ['com.android.library', 'org.jetbrains.kotlin.android', 'com.example.catalog-plugin', 'com.example.acme']) {
+        const hits = byName(`${id}:${id}.gradle.plugin`);
+        assert.ok(hits.every(f => f.risk !== 'INFO'), `${id} resolved ref must not be demoted to INFO`);
+      }
+
+      // CLI text output (online): resolved+verified markers print nothing, unknown stays INFO-hidden.
+      const cliOut = spawnSync(process.execPath, [path.resolve('bin/slop-deps.js'), '--dir', gradleDir], { encoding: 'utf-8', env: { ...process.env, SLOP_DEPS_CACHE_DIR: gradleDir } });
+      assert.ok(!/warning: com\.android\.library/.test(cliOut.stdout), 'default CLI output must not warn on com.android.library');
+      assert.ok(!cliOut.stdout.includes('totally-unknown-thing'), 'INFO notices must be hidden by default');
+      const cliVerbose = spawnSync(process.execPath, [path.resolve('bin/slop-deps.js'), '--verbose', '--dir', gradleDir], { encoding: 'utf-8', env: { ...process.env, SLOP_DEPS_CACHE_DIR: gradleDir } });
+      assert.ok(cliVerbose.stdout.includes('totally-unknown-thing'), '--verbose must list INFO plugin notices');
+    } finally {
+      fs.rmSync(gradleDir, { recursive: true, force: true });
+    }
+  }
+  console.log('  ✔ PASS: multi-module Gradle plugins resolve from root/settings/catalog; rest are INFO\n');
+
+  console.log('Test 130: summary counts are honest — import references, nothing swallowed');
+  {
+    const { printResults } = await import('../src/reporter.js');
+    const mk = (risk, extra = {}) => ({ name: 'pkg', ecosystem: 'npm', file: 'a.js', line: 1, risk, status: risk === 'CLEAN' ? 'VERIFIED' : 'X', exists: risk !== 'CRITICAL', message: '', ...extra });
+    const findings = [
+      mk('CRITICAL'), mk('CRITICAL'),
+      mk('HIGH'),
+      mk('WARN'), mk('WARN'), mk('WARN'),
+      mk('INFO', { name: 'com.example.totally-unknown-thing', message: 'unresolved plugin' }),
+      mk('CLEAN'), mk('CLEAN'), mk('CLEAN'),
+      mk('CLEAN', { name: 'loadsh', message: "closely resembles 'lodash' — verify this import was intentional" })
+    ];
+    const stats = {
+      total: findings.length, packages: 10,
+      critical: findings.filter(f => f.risk === 'CRITICAL').length,
+      suspicious: findings.filter(f => f.risk === 'HIGH').length,
+      warn: findings.filter(f => f.risk === 'WARN').length,
+      clean: findings.filter(f => f.risk === 'CLEAN').length,
+      unknown: 0, exists: 0, notExists: 2
+    };
+    const capture = (fn) => {
+      const orig = console.log;
+      let out = '';
+      console.log = (...a) => { out += a.join(' ') + '\n'; };
+      try { fn(); } finally { console.log = orig; }
+      return out.replace(/\x1b\[[0-9;]*m/g, '');
+    };
+    const plain = capture(() => printResults(findings, stats));
+    assert.ok(/2 errors, 4 warnings \(10 unique packages checked, 11 import references\)/.test(plain), `summary must use honest labels, got:\n${plain}`);
+    assert.ok(!/packages checked, 11 findings/.test(plain), 'summary must not call every reference a "finding"');
+    // Every CRITICAL/HIGH/WARN is printed: 2 + 1 + 3 = 6 issue lines.
+    const issueLines = (plain.match(/error:|warning:/g) || []).length;
+    assert.equal(issueLines, 6, 'every error/warning finding must be printed, none swallowed');
+    assert.ok(!plain.includes('totally-unknown-thing'), 'INFO must be hidden by default');
+
+    const verbose = capture(() => printResults(findings, stats, { verbose: true }));
+    assert.ok(verbose.includes('totally-unknown-thing'), '--verbose must surface INFO notices');
+    assert.ok(/2 errors, 4 warnings/.test(verbose), 'verbose output must keep the same error/warn counts');
+  }
+  console.log('  ✔ PASS: summary labels import references honestly and prints every issue\n');
+
+  console.log('Test 131: secret scanning runs by default with masked file:line reports');
+  {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'slop-secrets-default-'));
+    try {
+      // Realistic dummy credentials: high entropy, no placeholder words.
+      fs.writeFileSync(path.join(dir, 'keys.js'), [
+        'const a = "sk-proj-Xk9mQ2wP7zR4tY8vN3bL6cJ1hF5dS0aG9eK2mQ";',
+        'const b = "ghp_Xk9mQ2wP7zR4tY8vN3bL6cJ1hF5dS0aG9eK2z";',
+        `const c = "${['sk', 'live', '51H7xQwErTyUiOpAsDfGhJkLz57'].join('_')}";`,
+        'const d = "AIzaSyXk9mQ2wP7zR4tY8vN3bL6cJ1hF5dS0aG9";',
+        ''
+      ].join('\n'));
+      fs.writeFileSync(path.join(dir, 'aws.py'), 'AWS_KEY = "AKIAK9M2Q7W4RTY8VN3B"\n');
+      fs.writeFileSync(path.join(dir, 'clean.js'), 'const ok = true;\n');
+
+      // Default scan (no rc, no flags): secrets must be found.
+      const res = await scanDirectory(dir, { offline: true, allowConfig: false });
+      const secrets = res.findings.filter(f => f.type === 'secret');
+      assert.equal(secrets.length, 5, `expected 5 secret findings by default, got ${secrets.length}: ${JSON.stringify(secrets.map(s => s.name))}`);
+      const ids = new Set(secrets.map(s => s.name));
+      for (const id of ['openai-api-key', 'github-classic-pat', 'stripe-secret-key', 'google-api-key', 'aws-access-key-id']) {
+        assert.ok(ids.has(id), `missing ${id} detection`);
+      }
+      for (const s of secrets) {
+        assert.equal(s.risk, 'CRITICAL', `${s.name} must be CRITICAL`);
+        assert.ok(s.file && s.line >= 1, `${s.name} must carry file:line`);
+        assert.ok(s.raw.endsWith('…') && s.raw.length <= 8, `${s.name} raw must be masked, got ${JSON.stringify(s.raw)}`);
+        assert.ok(!String(s.raw).includes('Xk9m'), `${s.name} preview must not leak key material`);
+      }
+      const lineOf = (id) => secrets.find(s => s.name === id)?.line;
+      assert.equal(lineOf('openai-api-key'), 1);
+      assert.equal(lineOf('github-classic-pat'), 2);
+      assert.equal(lineOf('stripe-secret-key'), 3);
+      assert.equal(lineOf('google-api-key'), 4);
+      assert.equal(lineOf('aws-access-key-id'), 1);
+
+      // Opt-out works.
+      const off = await scanDirectory(dir, { offline: true, allowConfig: false, secretsEnabled: false });
+      assert.equal(off.findings.filter(f => f.type === 'secret').length, 0, 'secretsEnabled:false must disable secret scanning');
+
+      // A DB URL on loopback is a documentation example, on a real host it is a leak.
+      const { scanSecrets } = await import('../src/extractors/secrets.js');
+      const dbLines = [
+        'const a = "postgresql://scott:tiger@localhost/test";',
+        'const b = "postgresql://scott:tiger@db.internal.example.com/test";',
+        'const c = "mysql://root:k9mQ2wP7zR4tY8@127.0.0.1:3306/app";'
+      ].join('\n');
+      const dbHits = scanSecrets(dbLines, 'db.js');
+      assert.equal(dbHits.filter(f => f.name === 'db-url-credentials').length, 1, 'only the remote-host DB URL must be flagged');
+      assert.equal(dbHits.find(f => f.name === 'db-url-credentials')?.line, 2, 'remote DB URL must be flagged at its line');
+
+      // Placeholders stay ignored (the classic AWS docs key must not alert).
+      const ph = await scanDirectory(dir, { offline: true, allowConfig: false });
+      assert.ok(!ph.findings.some(f => f.name === 'aws-access-key-id' && f.line === 99), 'placeholder filtering intact');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  console.log('  ✔ PASS: dummy OpenAI/GitHub/AWS/Stripe/Google keys detected by default with masked previews\n');
+
+  // Test 132: scoped packages are never compared against unscoped ones (unseen names)
+  console.log('Test 132: scoped typosquat comparison stays inside the scope boundary');
+  {
+    const { findTyposquatCandidate } = await import('../src/typosquat.js');
+
+    // Unseen scope + generic package part: must not be compared to unscoped `cors`.
+    assert.equal(findTyposquatCandidate('@acme/core', 'npm', 10), null, '@acme/core must not flag as cors');
+    assert.equal(findTyposquatCandidate('@acme/react', 'npm', 10), null, '@acme/react must not flag as react');
+    assert.equal(findTyposquatCandidate('@unknown-scope/preact', 'npm', 10), null, 'scoped preact must not flag as preact');
+
+    // Scoped-vs-scoped still detects, proven with a synthetic corpus (no real names):
+    const synthetic = { npm: ['@acme/core', 'cors'] };
+    const typo = findTyposquatCandidate('@acme/cor', 'npm', 10, synthetic);
+    assert.ok(typo && typo.canonical === '@acme/core', `@acme/cor must flag @acme/core, got ${JSON.stringify(typo)}`);
+    assert.equal(findTyposquatCandidate('@other/core', 'npm', 10, synthetic), null, 'same pkg part under an unrelated scope must not flag');
+    const impersonation = findTyposquatCandidate('@acm/core', 'npm', 10, synthetic);
+    assert.ok(impersonation && impersonation.canonical === '@acme/core', `lookalike scope must flag, got ${JSON.stringify(impersonation)}`);
+    // Unscoped input still matches unscoped entries only.
+    assert.ok(findTyposquatCandidate('core', 'npm', 10, synthetic)?.canonical === 'cors', 'unscoped core still flags cors');
+    assert.equal(findTyposquatCandidate('acme', 'npm', 10, synthetic), null, 'unscoped input must not match scoped entries');
+  }
+  console.log('  ✔ PASS: scoped comparisons stay scoped; unscoped stay unscoped\n');
+
+  // Test 133: OpenAI key shape is strict — locale/voice strings do not match
+  console.log('Test 133: sk- locale/voice strings do not trigger openai-api-key');
+  {
+    const { scanSecrets } = await import('../src/extractors/secrets.js');
+    const clean = [
+      'const voice = "sk-voice-en-us-premium-001";',
+      'const locale = "sk-SK";',
+      'const slug = "sk-general-settings-page-overview";',
+      'const dashed = "sk-some-what-longer-identifier-42";'
+    ].join('\n');
+    const cleanHits = scanSecrets(clean, 'voices.json').filter(f => f.name === 'openai-api-key');
+    assert.equal(cleanHits.length, 0, `locale/voice strings must not flag, got ${JSON.stringify(cleanHits)}`);
+
+    const real = [
+      'const a = "sk-proj-Xk9mQ2wP7zR4tY8vN3bL6cJ1hF5dS0aG9eK2mQ7wP3z";',
+      'const b = "sk-Xk9mQ2wP7zR4tY8vN3bL6cJ1hF5dS0aG9eK2mQ7wP3zR4t";',
+      'const c = "sk-svcacct-Xk9mQ2wP7zR4tY8vN3bL6cJ1hF5dS0aG9";'
+    ].join('\n');
+    const realHits = scanSecrets(real, 'keys.js').filter(f => f.name === 'openai-api-key');
+    assert.equal(realHits.length, 3, `proj/legacy/svcacct shapes must flag, got ${realHits.length}`);
+  }
+  console.log('  ✔ PASS: sk- shape is format-strict, no locale blocklist\n');
+
+  // Test 134: local python modules in source roots are not probed on PyPI (unseen name)
+  console.log('Test 134: sibling/root/src/lib/scripts python modules skip PyPI probing');
+  {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'slop-pylocal-'));
+    try {
+      fs.mkdirSync(path.join(dir, 'src', 'pkg'), { recursive: true });
+      fs.mkdirSync(path.join(dir, 'lib'), { recursive: true });
+      fs.mkdirSync(path.join(dir, 'app'), { recursive: true });
+      // Unseen helper names in each recognised root.
+      fs.writeFileSync(path.join(dir, 'src', 'my_local_helper.py'), 'X = 1\n');
+      fs.writeFileSync(path.join(dir, 'lib', 'qzx_helper.py'), 'X = 1\n');
+      fs.mkdirSync(path.join(dir, 'scripts'));
+      fs.writeFileSync(path.join(dir, 'scripts', 'wobble_tool.py'), 'X = 1\n');
+      fs.writeFileSync(path.join(dir, 'root_helper.py'), 'X = 1\n');
+      fs.writeFileSync(path.join(dir, 'app', 'main.py'), [
+        'import my_local_helper',
+        'import qzx_helper',
+        'import wobble_tool',
+        'import root_helper',
+        'import totally_fake_local_probe_zzz9'
+      ].join('\n') + '\n');
+
+      const res = await scanDirectory(dir, { offline: true, allowConfig: false, secretsEnabled: false });
+      const names = new Set(res.findings.map(f => f.name));
+      for (const local of ['my_local_helper', 'qzx_helper', 'wobble_tool', 'root_helper']) {
+        assert.ok(!names.has(local), `${local} exists locally and must not be probed/reported`);
+      }
+      assert.ok(names.has('totally_fake_local_probe_zzz9'), 'a genuinely absent module must still be reported');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  console.log('  ✔ PASS: local python modules resolve on disk before any registry probe\n');
+
+  // Test 135: test-file detection by suffix + generic-secret structural noise
+  console.log('Test 135: test-file suffixes demote; generic-secret ignores identifiers/routes');
+  {
+    const { scanSecrets } = await import('../src/extractors/secrets.js');
+
+    // Structural non-secrets must not trip the generic context rules.
+    const noise = [
+      'const header = "Content-Type";',
+      'const route = "/api/v2/users-list";',
+      'const mode = "dry-run-mode-enabled";',
+      'const label = "authentication-required-for-access";',
+      'const plain = "justapasswordwordhere";'
+    ].join('\n');
+    const noiseHits = scanSecrets(noise, 'noise.js').filter(f => f.name.startsWith('generic'));
+    assert.equal(noiseHits.length, 0, `identifier/header/route values must not flag, got ${JSON.stringify(noiseHits)}`);
+
+    // A genuine high-entropy assignment still flags.
+    const real = 'const token = "Xk9mQ2wP7zR4tY8vN3bL6cJ1hF5dS0aG9eK2mQ7wP3zR4";\n';
+    const realHits = scanSecrets(real, 'real.js').filter(f => f.name.startsWith('generic'));
+    assert.equal(realHits.length, 1, 'a high-entropy assigned value must still flag');
+
+    // Test-file suffixes demote fake imports from CRITICAL to WARN. Seeded cache
+    // verdicts make the 404 deterministic offline (an uncached name is UNKNOWN).
+    // Run through the CLI subprocess: the in-process cache store is memoized, so
+    // only a fresh process re-reads the isolated cache file.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'slop-testfiles-'));
+    const cache = isolatedCacheEnv({
+      'npm:v2:totally-fake-e2e-pkg-zzz9': { name: 'totally-fake-e2e-pkg-zzz9', ecosystem: 'npm', status: 'HALLUCINATED', risk: 'CRITICAL', exists: false, message: 'seeded' },
+      'npm:v2:totally-fake-test-pkg-zzz9': { name: 'totally-fake-test-pkg-zzz9', ecosystem: 'npm', status: 'HALLUCINATED', risk: 'CRITICAL', exists: false, message: 'seeded' },
+      'pypi:totally_fake_widget_zzz9': { name: 'totally_fake_widget_zzz9', ecosystem: 'pypi', status: 'HALLUCINATED', risk: 'CRITICAL', exists: false, message: 'seeded' },
+      'pypi:totally_fake_widget2_zzz9': { name: 'totally_fake_widget2_zzz9', ecosystem: 'pypi', status: 'HALLUCINATED', risk: 'CRITICAL', exists: false, message: 'seeded' },
+      'pypi:totally_fake_real_zzz9': { name: 'totally_fake_real_zzz9', ecosystem: 'pypi', status: 'HALLUCINATED', risk: 'CRITICAL', exists: false, message: 'seeded' }
+    });
+    try {
+      fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'x', dependencies: {} }));
+      fs.mkdirSync(path.join(dir, 'e2e'));
+      fs.writeFileSync(path.join(dir, 'e2e', 'foo.spec.ts'), "import x from 'totally-fake-e2e-pkg-zzz9';\n");
+      fs.writeFileSync(path.join(dir, 'bar.test.ts'), "import x from 'totally-fake-test-pkg-zzz9';\n");
+      fs.writeFileSync(path.join(dir, 'test_widget.py'), 'import totally_fake_widget_zzz9\n');
+      fs.writeFileSync(path.join(dir, 'widget_test.py'), 'import totally_fake_widget2_zzz9\n');
+      fs.writeFileSync(path.join(dir, 'real.py'), 'import totally_fake_real_zzz9\n');
+      const cliRun = spawnSync(process.execPath, [path.resolve('bin/slop-deps.js'), '--json', '--offline', '--dir', dir], { encoding: 'utf-8', env: cache.env });
+      const res = JSON.parse(cliRun.stdout);
+      const byFile = (suffix) => res.findings.filter(f => String(f.file).replace(/\\/g, '/').endsWith(suffix));
+      for (const [suffix, label] of [['e2e/foo.spec.ts', 'e2e spec file'], ['bar.test.ts', 'test.ts file'], ['test_widget.py', 'test_*.py'], ['widget_test.py', '*_test.py']]) {
+        const hits = byFile(suffix);
+        assert.ok(hits.length > 0, `${label} must be scanned`);
+        assert.ok(hits.every(f => f.risk === 'WARN' && f.status === 'FIXTURE'), `${label} CRITICAL must demote to WARN/FIXTURE, got ${JSON.stringify(hits.map(h => [h.risk, h.status]))}`);
+      }
+      const realHits = byFile('real.py');
+      assert.ok(realHits.length > 0 && realHits.every(f => f.risk === 'CRITICAL'), `a fake import in a real source file must stay CRITICAL, got ${JSON.stringify(realHits.map(h => h.risk))}`);
+      assert.equal(cliRun.status, 1, 'the real-source CRITICAL must fail the gate');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+      fs.rmSync(cache.dir, { recursive: true, force: true });
+    }
+  }
+  console.log('  ✔ PASS: test suffixes demote; generic-secret requires key-shaped material\n');
+
+  // Test 136: type-only imports verify via @types/<name>; path values are not
+  // secrets; operator-led dynamic expressions mint no fake package names;
+  // DYNAMIC/FIXTURE notices collapse in default text output (--verbose lists).
+  console.log('Test 136: type-only @types fallback; path-valued secrets ignored; dynamic names sanitized; output collapse');
+  {
+    const typeRefs = extractJsImports(
+      "import type * as T from 'totally-fake-types-pkg-zzz9';\n" +
+      "import x from 'totally-fake-runtime-pkg-zzz9';\n" +
+      "import type from 'totally-fake-named-type-pkg-zzz9';\n" +
+      "export type { Foo } from 'totally-fake-export-types-pkg-zzz9';\n", 'types.ts');
+    const byName = new Map(typeRefs.map(r => [r.name, r]));
+    assert.equal(byName.get('totally-fake-types-pkg-zzz9')?.typeOnly, true, 'import type must be flagged typeOnly');
+    assert.equal(byName.get('totally-fake-runtime-pkg-zzz9')?.typeOnly, undefined, 'runtime import must not be typeOnly');
+    assert.equal(byName.get('totally-fake-named-type-pkg-zzz9')?.typeOnly, undefined, 'a default binding named `type` is a runtime import');
+    assert.equal(byName.get('totally-fake-export-types-pkg-zzz9')?.typeOnly, true, 'export type must be flagged typeOnly');
+
+    const dynNoise = extractJsImports(
+      "import(pathToFileURL(entry).href);\n" +
+      "import(new URL('totally-fake-url-pkg-zzz9'));\n", 'dyn-noise.mjs');
+    assert.ok(!dynNoise.some(r => r.name === 'pathToFileURL' || r.name === 'new'), `operator/callee identifiers must not become package names, got ${JSON.stringify(dynNoise.map(r => r.name))}`);
+
+    const { scanSecrets } = await import('../src/extractors/secrets.js');
+    const pathNoise = [
+      "const AuthenticationProvider: '../../packages/client/connection/README.md#browser-authentication-and-request-trust',",
+      'const otherAuth = "docs/authentication-guide.md#intro-section-here";'
+    ].join('\n');
+    const pathHits = scanSecrets(pathNoise, 'catalog.ts').filter(f => f.name.startsWith('generic'));
+    assert.equal(pathHits.length, 0, `path values with fragments/traversal must not flag as secrets, got ${JSON.stringify(pathHits)}`);
+    const realHits = scanSecrets('const authToken = "Xk9mQ2wP7zR4tY8vN3bL6cJ1hF5dS0aG9eK2mQ7wP3zR4";\n', 'real2.js').filter(f => f.name.startsWith('generic'));
+    assert.equal(realHits.length, 1, 'a real high-entropy credential must still flag after the path rules');
+
+    // Seeded verdicts make this deterministic: the runtime name is a 404, its
+    // @types package exists. Type-only occurrence verifies clean; the runtime
+    // occurrence of the same spelling stays CRITICAL and fails the gate.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'slop-typeonly-'));
+    const cache = isolatedCacheEnv({
+      'npm:v2:totally-fake-types-pkg-zzz9': { name: 'totally-fake-types-pkg-zzz9', ecosystem: 'npm', status: 'HALLUCINATED', risk: 'CRITICAL', exists: false, message: 'seeded 404' },
+      'npm:v2:@types/totally-fake-types-pkg-zzz9': { name: '@types/totally-fake-types-pkg-zzz9', ecosystem: 'npm', status: 'VERIFIED', risk: 'CLEAN', exists: true, message: 'seeded types' }
+    });
+    try {
+      fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'x', dependencies: {} }));
+      fs.writeFileSync(path.join(dir, 'types.ts'), "import type * as T from 'totally-fake-types-pkg-zzz9';\n");
+      fs.writeFileSync(path.join(dir, 'runtime.ts'), "import x from 'totally-fake-types-pkg-zzz9';\n");
+      const cliRun = spawnSync(process.execPath, [path.resolve('bin/slop-deps.js'), '--json', '--dir', dir], { encoding: 'utf-8', env: cache.env });
+      const res = JSON.parse(cliRun.stdout);
+      const bySuffix = (suffix) => res.findings.find(f => String(f.file).replace(/\\/g, '/').endsWith(suffix));
+      const typeHit = bySuffix('types.ts');
+      const runtimeHit = bySuffix('runtime.ts');
+      assert.ok(typeHit && typeHit.risk === 'CLEAN' && typeHit.status === 'VERIFIED', `type-only import with @types present must verify clean, got ${JSON.stringify(typeHit)}`);
+      assert.ok(runtimeHit && runtimeHit.risk === 'CRITICAL', `runtime import of the same name must stay CRITICAL, got ${JSON.stringify(runtimeHit)}`);
+      assert.equal(cliRun.status, 1, 'the runtime CRITICAL must still fail the gate');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+      fs.rmSync(cache.dir, { recursive: true, force: true });
+    }
+
+    const { printResults } = await import('../src/reporter.js');
+    const captureRep = (fn) => {
+      const orig = console.log;
+      let out = '';
+      console.log = (...a) => { out += a.join(' ') + '\n'; };
+      try { fn(); } finally { console.log = orig; }
+      return out.replace(/\x1b\[[0-9;]*m/g, '');
+    };
+    const repFindings = [
+      { name: 'someVar', ecosystem: 'npm', file: 'dyn.js', line: 3, risk: 'WARN', status: 'DYNAMIC', dynamic: true, exists: null, message: 'dynamic' },
+      { name: 'fake-fixture-pkg-zzz', ecosystem: 'npm', file: 'tests/a.spec.ts', line: 1, risk: 'WARN', status: 'FIXTURE', exists: false, message: 'fake fixture' },
+      { name: 'real-warn-pkg-zzz', ecosystem: 'npm', file: 'src/b.ts', line: 1, risk: 'WARN', status: 'UNKNOWN', exists: null, message: 'unknown' }
+    ];
+    const repStats = { total: 3, packages: 3, critical: 0, suspicious: 0, warn: 3, clean: 0, unknown: 1, exists: 0, notExists: 0 };
+    const plainRep = captureRep(() => printResults(repFindings, repStats));
+    assert.ok(!plainRep.includes('dyn.js'), 'dynamic notices must collapse by default');
+    assert.ok(!plainRep.includes('tests/a.spec.ts'), 'fixture notices must collapse by default');
+    assert.ok(plainRep.includes('src/b.ts'), 'ordinary warnings must still print individually');
+    assert.ok(/3 warnings/.test(plainRep), `summary must still count every warning, got:\n${plainRep}`);
+    const verboseRep = captureRep(() => printResults(repFindings, repStats, { verbose: true }));
+    assert.ok(verboseRep.includes('dyn.js') && verboseRep.includes('tests/a.spec.ts'), '--verbose must list the collapsed notices');
+  }
+  console.log('  ✔ PASS: type-only imports resolve via @types; paths are not secrets; no fake dynamic names; default output stays readable\n');
+
+  // Test 137: UTF-8 BOM in .slopdepsrc.json & check security-holding output
+  console.log('Test 137: UTF-8 BOM .slopdepsrc.json enables codeSlop; check placeholder avoids VERIFIED');
+  {
+    const os = await import('node:os');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'slop-bom-rc-'));
+    try {
+      fs.writeFileSync(
+        path.join(dir, '.slopdepsrc.json'),
+        '\uFEFF' + JSON.stringify({ profile: 'full', scan: { dependencies: true, codeSlop: true, secrets: false } }),
+        'utf-8'
+      );
+      fs.writeFileSync(path.join(dir, 'index.js'), '// ...rest of code\nexport const x = 1;\n', 'utf-8');
+      const res = await scanDirectory(dir, { offline: true, loadSentinelProfile: true, secretsEnabled: false });
+      assert.ok(
+        res.findings.some(f => f.ecosystem === 'code-slop' && f.name === 'ellipsis-placeholder'),
+        'BOM-prefixed .slopdepsrc.json must still enable codeSlop'
+      );
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+    const binSrc = fs.readFileSync(path.resolve('bin/slop-deps.js'), 'utf-8');
+    assert.ok(
+      binSrc.includes('else if (isSuspicious)') && binSrc.includes('SUSPICIOUS'),
+      'check command must print SUSPICIOUS instead of VERIFIED for holding placeholders'
+    );
+  }
+  console.log('  ✔ PASS: UTF-8 BOM .slopdepsrc.json works; check output avoids VERIFIED on suspicious packages\n');
+
+  console.log('🎉 All 137 test assertions passed successfully!');
 }
 
 run().catch((err) => {

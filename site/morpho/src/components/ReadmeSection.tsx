@@ -3,7 +3,7 @@ import { BookOpen, Terminal } from 'lucide-react';
 import { CatState, PixelSittingCat } from './PixelSittingCat';
 
 const GITHUB_REPO_URL = 'https://github.com/viditx/slop-deps';
-const VERSION = 'v0.0.8';
+const VERSION = 'v0.0.8.1';
 
 type Tab = 'overview' | 'threats' | 'security' | 'story';
 
@@ -28,23 +28,23 @@ export function ReadmeSection() {
       className="relative w-full max-w-[720px] mx-auto px-4"
     >
       {/* Tab bar header */}
-      <div className="flex items-end justify-between gap-2 mb-[-2px] px-1">
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-2 mb-[-2px] px-1">
         <div className="flex items-center gap-1.5 sm:gap-2">
-          <span className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#080A0F] border-2 border-b-0 border-[#F5F5F0]/30 font-pixel text-[10px] uppercase tracking-[0.08em] text-[#F5F5F0]">
+          <span className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#080A0F] border-2 border-b-0 border-[#F5F5F0]/45 font-pixel text-[10px] uppercase tracking-[0.08em] text-[#F5F5F0]">
             <BookOpen aria-hidden="true" className="w-3.5 h-3.5" strokeWidth={2.5} />
             <span>readme.md</span>
           </span>
-          <span className="hidden sm:inline font-terminal text-[11px] text-[#F5F5F0]/65">
+          <span className="font-terminal text-[11px] text-[#F5F5F0]/65">
             {VERSION}
           </span>
         </div>
 
         {/* Minimal segmented navigation */}
-        <div className="flex items-center gap-1 bg-[#040507] p-1 border border-[#F5F5F0]/20 pixel-pill-clip">
+        <div className="flex flex-wrap items-center gap-1 bg-[#040507] p-1 border border-[#F5F5F0]/25 pixel-pill-clip">
           <button
             type="button"
             onClick={() => setActiveTab('overview')}
-            className={`px-2.5 py-1 font-pixel text-[9px] uppercase tracking-[0.06em] transition-all cursor-pointer ${
+            className={`px-2 sm:px-2.5 py-1 font-pixel text-[8px] sm:text-[9px] uppercase tracking-[0.06em] transition-[background-color,color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] cursor-pointer focus-visible:outline-2 focus-visible:outline-[#F5F5F0] focus-visible:outline-offset-1 ${
               activeTab === 'overview'
                 ? 'bg-[#F5F5F0] text-[#080A0F] font-bold'
                 : 'text-[#F5F5F0]/60 hover:text-[#F5F5F0]'
@@ -55,7 +55,7 @@ export function ReadmeSection() {
           <button
             type="button"
             onClick={() => setActiveTab('threats')}
-            className={`px-2.5 py-1 font-pixel text-[9px] uppercase tracking-[0.06em] transition-all cursor-pointer ${
+            className={`px-2 sm:px-2.5 py-1 font-pixel text-[8px] sm:text-[9px] uppercase tracking-[0.06em] transition-[background-color,color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] cursor-pointer focus-visible:outline-2 focus-visible:outline-[#F5F5F0] focus-visible:outline-offset-1 ${
               activeTab === 'threats'
                 ? 'bg-[#F5F5F0] text-[#080A0F] font-bold'
                 : 'text-[#F5F5F0]/60 hover:text-[#F5F5F0]'
@@ -66,7 +66,7 @@ export function ReadmeSection() {
           <button
             type="button"
             onClick={() => setActiveTab('security')}
-            className={`px-2.5 py-1 font-pixel text-[9px] uppercase tracking-[0.06em] transition-all cursor-pointer ${
+            className={`px-2 sm:px-2.5 py-1 font-pixel text-[8px] sm:text-[9px] uppercase tracking-[0.06em] transition-[background-color,color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] cursor-pointer focus-visible:outline-2 focus-visible:outline-[#F5F5F0] focus-visible:outline-offset-1 ${
               activeTab === 'security'
                 ? 'bg-[#F5F5F0] text-[#080A0F] font-bold'
                 : 'text-[#F5F5F0]/60 hover:text-[#F5F5F0]'
@@ -77,7 +77,7 @@ export function ReadmeSection() {
           <button
             type="button"
             onClick={() => setActiveTab('story')}
-            className={`px-2.5 py-1 font-pixel text-[9px] uppercase tracking-[0.06em] transition-all cursor-pointer ${
+            className={`px-2 sm:px-2.5 py-1 font-pixel text-[8px] sm:text-[9px] uppercase tracking-[0.06em] transition-[background-color,color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] cursor-pointer focus-visible:outline-2 focus-visible:outline-[#F5F5F0] focus-visible:outline-offset-1 ${
               activeTab === 'story'
                 ? 'bg-[#F5F5F0] text-[#080A0F] font-bold'
                 : 'text-[#F5F5F0]/60 hover:text-[#F5F5F0]'
@@ -88,8 +88,9 @@ export function ReadmeSection() {
         </div>
       </div>
 
-      {/* Main Card */}
-      <div className="pixel-card-clip border-2 border-[#F5F5F0]/30 bg-[#080A0F] p-5 sm:p-6 flex flex-col gap-5">
+      {/* Main Card (double-layer notched pixel bezel matching DropBox) */}
+      <div className="p-[2px] bg-[#F5F5F0]/50 pixel-card-clip shadow-[0_24px_64px_rgba(0,0,0,0.75)]">
+        <div className="pixel-card-clip border border-[#F5F5F0]/25 bg-[#080A0F] p-5 sm:p-6 flex flex-col gap-5">
         
         {/* Top bar: title + cat */}
         <div className="flex items-start justify-between gap-4">
@@ -241,7 +242,7 @@ export function ReadmeSection() {
 
             <div className="border border-[#F5F5F0]/15 bg-[#040507] p-3 font-terminal text-xs text-[#F5F5F0]/75 leading-relaxed">
               <p>
-                <strong className="text-[#F5F5F0]">Attack Surface:</strong> Attackers monitor LLM outputs, register the non-existent package names on public registries, and wait for unsuspecting developers to run <code className="text-[#F5F5F0]">npm install</code> or <code className="text-[#F5F5F0]">pip install</code>.
+                <strong className="text-[#F5F5F0]">Attack Surface:</strong> Attackers watch public LLM outputs, claim unregistered names on npm or PyPI, and wait for someone to run <code className="text-[#F5F5F0]">npm install</code> or <code className="text-[#F5F5F0]">pip install</code>.
               </p>
             </div>
           </div>
@@ -256,14 +257,14 @@ export function ReadmeSection() {
             <div className="border border-[#F5F5F0]/30 bg-[#F5F5F0]/5 p-3 flex flex-col gap-2">
               <div className="flex items-center justify-between">
                 <span className="font-pixel text-xs text-[#F5F5F0] uppercase tracking-[0.06em]">
-                  Red-Teamed Architecture
+                  Execution &amp; Gates
                 </span>
                 <span className="font-terminal text-xs text-[#F5F5F0] font-bold">
-                  128/128 Tests Green
+                  137/137 Tests Pass
                 </span>
               </div>
               <p className="font-terminal text-[11px] text-[#F5F5F0]/75 leading-snug">
-                Pure headless execution. Zero open ports, zero listening sockets, zero telemetry, and fail-closed CI exits (code 1 on hallucination, code 2 on error).
+                Runs headless in your shell or browser with no listening sockets or telemetry. Exits 1 on hallucinated packages or leaked keys, 2 on scan or --strict errors.
               </p>
             </div>
 
@@ -302,7 +303,7 @@ export function ReadmeSection() {
             <div className="flex items-center justify-between gap-3 pt-1">
               <a
                 href="feedback.html"
-                className="inline-flex items-center gap-2 px-3.5 py-2 bg-[#F5F5F0] hover:bg-white text-[#080A0F] font-pixel text-[10px] uppercase font-bold pixel-pill-clip transition-all"
+                className="inline-flex items-center gap-2 px-3.5 py-2 bg-[#F5F5F0] hover:bg-white text-[#080A0F] font-pixel text-[10px] uppercase font-bold pixel-pill-clip transition-[background-color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97]"
               >
                 <span>drop your ratings & feedback &rarr;</span>
               </a>
@@ -313,6 +314,7 @@ export function ReadmeSection() {
           </div>
         )}
 
+        </div>
       </div>
     </section>
   );

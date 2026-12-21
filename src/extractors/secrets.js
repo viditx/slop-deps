@@ -12,8 +12,12 @@ const PREFIX_RULES = [
   {
     id: 'openai-api-key',
     label: 'OpenAI API key',
-    // (?!ant-) keeps sk-ant- keys attributed to the Anthropic rule
-    re: /\bsk-(?!ant-)[A-Za-z0-9_-]{20,}\b/g
+    // Two real shapes only: prefixed project/service/admin keys, and the legacy
+    // long alphanumeric form. A loose `sk-<anything{20,}>` also matched locale and
+    // voice identifiers (`sk-voice-en-us-premium-001` in voices.json). No locale
+    // blocklist — the format itself is the discriminator. (?!ant-) keeps sk-ant-
+    // keys attributed to the Anthropic rule above.
+    re: /\bsk-(?!ant-)(?:(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,}|[A-Za-z0-9]{32,})\b/g
   },
   {
     id: 'github-classic-pat',
@@ -63,7 +67,10 @@ const CONTENT_RULES = [
   {
     id: 'pem-private-key',
     label: 'private key block',
-    re: /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
+    // Body must be base64 lines only. A certificate library CONSTRUCTING a PEM
+    // (`append("-----BEGIN PRIVATE KEY-----\n")` + encode(key) + append(END))
+    // spans code between the markers and must not match.
+    re: /-----BEGIN [A-Z ]*PRIVATE KEY-----[\sA-Za-z0-9+/=]*?-----END [A-Z ]*PRIVATE KEY-----/g,
     preview: (m) => '-----BEGIN…KEY'
   },
   {
@@ -112,12 +119,33 @@ function shannonEntropy(str) {
   return bits;
 }
 
-function isPlausibleSecret(token, minEntropy) {
-  if (!token || token.length < 16) return false;
+function isPlausibleSecret(token, minEntropy, minLen = 16) {
+  if (!token || token.length < minLen) return false;
   const lower = token.toLowerCase();
   if (PLACEHOLDER_HINTS.some(hint => lower.includes(hint))) return false;
   if (ALL_X_RE.test(token)) return false;
+  // A path is not a credential: `Authentication: 'advanced/authentication.md'` matches
+  // the generic context rule (auth + quoted string) but the value is a filename.
+  // Require BOTH a separator and a file-extension ending, so base64 secrets that
+  // merely contain '/' still count. The extension may be followed by a fragment
+  // or query (`README.md#authentication`) — still a document path, not key material.
+  if (token.includes('/') && /\.[a-z0-9]{2,5}(?:$|[#?\/])/i.test(token)) return false;
+  // Relative traversal (`../../packages/...`) is a filesystem path by
+  // construction; no credential format begins with a dot segment.
+  if (/^\.{1,2}[\/\\]/.test(token)) return false;
+  if (token.includes('://')) return false;
   return shannonEntropy(token) >= minEntropy;
+}
+
+// Structural non-secrets for the GENERIC context rules: plain words, kebab/camel
+// identifiers, header names and route slugs share one shape — letters (and -/_)
+// with no digits and no base64 symbols. Real key material mixes character classes.
+// Applied only to generic rules; format-specific prefix rules already prove shape.
+function looksLikeIdentifier(token) {
+  if (token.startsWith('/') || token.startsWith('.')) return true; // route/path value
+  if (/\d/.test(token)) return false;
+  if (/[+/=]/.test(token)) return false;
+  return /^[A-Za-z]+(?:[-_][A-Za-z]+)*$/.test(token);
 }
 
 function maskToken(token) {
@@ -150,6 +178,18 @@ export function scanSecrets(sourceCode, filePath = '') {
     rule.re.lastIndex = 0;
     let m;
     while ((m = rule.re.exec(sourceCode)) !== null) {
+      // A DB URL on loopback, or on a bare single-label host with a short dummy
+      // password (`postgresql://scott:tiger@host/test`), is a documentation/dev
+      // example by construction. Real leaked credentials point at an FQDN/IP with a
+      // real password. Protocol rule, not a name list.
+      if (rule.id === 'db-url-credentials') {
+        const m2 = m[0].match(/\/\/[^:\/\s@]+:([^@\/\s]+)@([^:\/\s]+)/);
+        const pw = m2 ? m2[1] : '';
+        const host = m2 ? m2[2].toLowerCase() : '';
+        const isLoopback = host === 'localhost' || host === '::1' || host === '[::1]' || host.startsWith('127.');
+        const isBareHost = host.length > 0 && !host.includes('.');
+        if (isLoopback || (isBareHost && pw.length < 10)) continue;
+      }
       findings.push({
         name: rule.id,
         type: 'secret',
@@ -189,7 +229,12 @@ export function scanSecrets(sourceCode, filePath = '') {
       let m;
       while ((m = rule.re.exec(text)) !== null) {
         const token = m[2] ?? m[1] ?? m[0];
-        if (!isPlausibleSecret(token, 3.5)) continue;
+        // Generic assignment rules are the noisy ones, so they demand more: longer
+        // values, higher entropy, and a shape that key material actually has. The
+        // AWS-secret rule keeps its own strict shape and only needs plausibility.
+        const isGeneric = rule.id === 'generic-secret' || rule.id === 'generic-env-secret';
+        if (!isPlausibleSecret(token, isGeneric ? 4.0 : 3.5, isGeneric ? 24 : 16)) continue;
+        if (isGeneric && looksLikeIdentifier(token)) continue;
         contextFound = true;
         findings.push(buildFinding(rule.id, rule.label, token, filePath, lineNo, rule.id === 'generic-env-secret' ? m[1] : null));
         break;

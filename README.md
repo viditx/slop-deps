@@ -19,7 +19,7 @@ Windows standalone binary `slopdeps-installer.exe` is also available on [Release
 [![npm version](https://img.shields.io/npm/v/slop-deps?color=cb3837)](https://www.npmjs.com/package/slop-deps)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 [![Dependencies: Zero](https://img.shields.io/badge/Dependencies-0-success.svg)](package.json)
-[![Tests: 128 Passing](https://img.shields.io/badge/Tests-128%2F128%20PASS-brightgreen.svg)](test/run-tests.js)
+[![Tests: 137 Passing](https://img.shields.io/badge/Tests-137%2F137%20PASS-brightgreen.svg)](test/run-tests.js)
 [![Node.js: >=18](https://img.shields.io/badge/Node.js-%3E%3D18-brightgreen.svg)](https://nodejs.org)
 
 ```text
@@ -56,7 +56,7 @@ The moment you run `npm install` or `pip install`:
 ## How It Works
 
 - **Static Lexer:** Zero-dependency lexical parser for JS/TS, Python, Rust, Kotlin/Gradle, Deno/Bun (`deno.json`, `deno.jsonc`), and manifests. Handles dynamic imports, static concatenation (`'a' + 'b'`), and type-only imports without compiler overhead.
-- **Bundled Popularity Corpus:** 4,179 ecosystem packages verified offline in sub-millisecond time with zero telemetry.
+- **Bundled Popularity Corpus:** 4,202 ecosystem packages verified offline in memory with no telemetry.
 - **Upstream Registry Probes:** Direct HTTPS checks to `npmjs.org`, `pypi.org`, `crates.io`, and Maven Central / Google Maven / Gradle Plugin Portal with local TTL disk caching.
 - **Offline Typosquat Engine:** Damerau-Levenshtein and homoglyph detection for lookalike attacks targeting popular dependencies (`reqeusts` -> `requests`).
 - **Private Scope Discovery:** Auto-detects internal enterprise packages from `.npmrc` and root `package.json` to prevent false alarms on internal monorepo code.
@@ -65,17 +65,17 @@ The moment you run `npm install` or `pip install`:
 
 ## Scan Profiles (Code Slop & Secrets)
 
-`slopdeps init` asks you to pick a scanning profile, persisted to `.slopdepsrc.json`:
+Running `slopdeps` directly scans dependencies and leaked secrets by default (pass `--no-secrets` or set `"secrets": false` to skip secret checks). For repeatable repo config, `slopdeps init` writes a profile to `.slopdepsrc.json`:
 
 | Profile | Modules |
 |:---|:---|
-| `lean` (default) | Dependencies only |
+| `lean` | Dependencies only (`codeSlop: false`, `secrets: false`) |
 | `full` | Dependencies + Code Slop + Secrets |
 | `custom` | Pick modules individually |
 
-- **Code Slop Scanner** flags AI placeholders committed to source: `// TODO`, `// ...rest of code`, `pass  # TODO`, `raise NotImplementedError`, and stray `debugger;` statements. A single-pass lexer keeps string literals, URLs, and template text out of the results.
-- **Secrets Scanner** catches leaked credentials (OpenAI `sk-`, Anthropic `sk-ant-`, GitHub `ghp_` / `github_pat_`, AWS `AKIA`/`ASIA`, Stripe `sk_live_`) plus generic high-entropy key material via Shannon entropy — including `.env` files. Findings carry a masked preview only; raw secrets never appear in output. Leaks exit code 1 (critical).
-- Scanning runs with `scan` flags in `.slopdepsrc.json`, e.g. `{ "profile": "full", "scan": { "dependencies": true, "codeSlop": true, "secrets": true } }`. Code slop and secrets toggles apply automatically to CLI and pre-commit scans (additive local analysis); the `dependencies: false` downgrade requires `--trust-config`, since it can hide hallucinated imports.
+- **Code Slop Scanner** catches committed placeholders (`// TODO`, `// ...rest of code`, `pass  # TODO`, `raise NotImplementedError`, stray `debugger;`) while skipping string literals, URLs, and template text.
+- **Secrets Scanner** catches leaked keys (`sk-`, `sk-ant-`, `ghp_`, `github_pat_`, `AKIA`/`ASIA`, `sk_live_`) plus high-entropy tokens in source and `.env` files. Output prints masked prefixes only, never raw keys; leaked keys in real source exit 1 (deliberate test fixtures, docs examples, and loopback DB URLs are demoted).
+- `.slopdepsrc.json` stores a `scan` block like `{ "profile": "full", "scan": { "dependencies": true, "codeSlop": true, "secrets": true } }`. Disabling `dependencies: false` requires `--trust-config` so a repo file cannot quietly turn off package checks.
 
 ---
 
@@ -118,6 +118,8 @@ slopdeps --strict
 | `--offline` | Air-gapped verification via local corpus + cache (zero network calls). |
 | `--fix` | AI-assisted import repair with atomic `.bak` backups and safety guards. |
 | `--strict` | Fail-closed gate: exit code 2 on warnings, critical findings, or errors. |
+| `--no-secrets` | Disable default secret scanning for the current run. |
+| `--verbose` | Print collapsed non-gating notices (dynamic imports, test fixtures, unversioned Gradle plugins). |
 | `--json / --sarif` | Machine-readable outputs for GitHub Code Scanning, agents, and CI pipelines. |
 | `--update-corpus` | Refresh popularity dataset from live registries & recalculate SHA-256 manifest. |
 
@@ -151,15 +153,15 @@ If exit code is non-zero, DO NOT install. Choose a verified alternative.
 
 ---
 
-## Exit Code Contract
+## Exit Codes
 
-`slop-deps` guarantees a strict, predictable exit code contract for CI/CD automation:
+Exit codes used by local gates and CI:
 
 | Code | Meaning | Condition |
 |:---:|:---|:---|
-| `0` | **Clean** | All imports verified to exist on registries or local corpus. |
-| `1` | **Findings** | At least one confirmed hallucinated/non-existent package detected. |
-| `2` | **Strict Failure / Error** | In `--strict` mode: at least one `UNKNOWN` probe/lexer result; or unhandled syntax/tool error. |
+| `0` | **Clean** | All imports verified against registries or the offline corpus. |
+| `1` | **Findings** | At least one hallucinated/non-existent package or leaked key in source. |
+| `2` | **Strict Failure / Error** | With `--strict`: any `UNKNOWN` probe/lexer result; or invalid args, missing path, or scan error. |
 
 ---
 
@@ -185,18 +187,13 @@ jobs:
 
 ---
 
-## FAQ: Deterministic Defense vs. System Prompting (The Prologic Defense)
+## Why Not Just Use a System Prompt?
 
-**Q: Why not just add "Do not invent fake packages" to the AI system prompt (`CLAUDE.md`, Cursor rules, custom instructions)?**
+**Q: Why not just tell the AI "never invent fake packages" in `CLAUDE.md` or `.cursorrules`?**
 
-**A:** System prompts are *probabilistic recommendations*, not deterministic gates. Large Language Models (LLMs) operate under token entropy: under complex multi-turn context compaction, deep refactoring requests, or high temperature, LLMs routinely ignore negative constraints ("hallucination drift").
+**A:** Prompt instructions fail quietly. Models drop negative rules mid-refactor or after context compaction, invent plausible near-matches (`react-router-dom-v6`, `fastapi-cors`), and developers paste snippets from web chats where repo instructions never ran.
 
-Furthermore, prompt instructions offer zero protection when:
-1. **Plausible Lookalikes:** An agent hallucinates a subtle variant of an existing package (e.g., `react-router-dom-v6` or `fastapi-cors`).
-2. **Copy-Pasting Developers:** A developer copies AI-generated snippets from ChatGPT, Claude, or DeepSeek web chat directly into their project without reading every import line.
-3. **Automated CI Gates:** Pre-commit hooks and CI pipelines need a machine-verifiable, deterministic fail-closed exit code (`exit 1` or `exit 2`), not fuzzy probabilities.
-
-`slop-deps` operates as an absolute compiler-level AST barrier. It doesn't ask the AI to be polite; it inspects actual AST imports and cross-references live registry indices and offline corpora before `npm install` or `pip install` can execute untrusted lifecycle scripts.
+Pre-commit hooks and CI need a deterministic exit code (`1` on findings, `2` on strict failures or errors), not markdown advice. `slop-deps` parses source imports and queries the offline corpus and live registries before `npm install` or `pip install` runs any postinstall script.
 
 ---
 
@@ -238,13 +235,9 @@ Windows release binaries (`slopdeps-installer.exe`) are currently self-distribut
 
 ## How This Was Built & AI Authorship
 
-> **Full Disclosure on AI Commits:** Every line of code, test case, and commit in this repository was authored and executed by AI coding agents (Google Antigravity, Claude, DeepSeek) under human architectural orchestration and ruthless test verification.
+Vidit wrote the threat model, scanner scope, and exit contracts. AI coding agents (Google Antigravity, Claude, DeepSeek) wrote the lexers, registry clients, tests, and Windows installer.
 
-- **Human-Directed Architecture:** Threat modeling, scanner scope, and fail-closed exit contracts defined by Vidit.
-- **AI Agent Execution:** 100% of commits, AST lexers, registry clients, and CI workflows implemented by AI agents.
-- **Verification Over Trust:** Zero code accepted without passing the automated 128-test deterministic regression suite and zero-runtime-dependency CI invariant.
-- **Red-Team Hardened:** Subjected to 3 rounds of adversarial audits to eliminate parser blindspots, TOML escapes, and secret leakage.
-- **Native Windows Release:** Inno Setup 6 installer with verified PE resource headers and SHA-256 release checksums.
+Every change runs against the 137-assertion suite (`test/run-tests.js`) and the CI check verifying zero runtime dependencies in `package.json`. Real-world false positives are checked against open-source repositories (type-only `@types` imports, Gradle versionless plugins, Rust renames, PEP 735 groups).
 
 ---
 
@@ -252,12 +245,10 @@ Windows release binaries (`slopdeps-installer.exe`) are currently self-distribut
 
 slop-deps started as a throwaway weekend build: my AI agent kept inventing packages that do not exist, so I made a scanner that proves it. Two weeks later it became this. If it saved you from a fake dependency, drop a rating.
 
-👉 **[Rate slop-deps & Drop Feedback](https://slop-deps.pages.dev/feedback.html)**
+**[Rate slop-deps & Drop Feedback](https://slop-deps.pages.dev/feedback.html)**
 
 ---
 
 ## License
 
 MIT © [Vidit Patil](https://github.com/viditx)
-
-*Made for devs who code at 2 AM with AI agents. Good luck with your hallucinated packages.*

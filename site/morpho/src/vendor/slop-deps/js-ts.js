@@ -427,9 +427,24 @@ function isStaticLiteralConcat(expr) {
   return parts.length > 1 && parts.every((part) => literalStringValue(part.trim()) !== null);
 }
 
+// True reserved words can never be a bare specifier variable: `new URL(...)`,
+// `typeof x`, `await import(...)` expressions start with an operator, not a
+// name. Naming the operator as a "package" (`new` ×12 in one real repo) is
+// pure noise. Contextual identifiers (`of`, `async`, `from`) stay allowed.
+const JS_RESERVED = new Set([
+  'await', 'break', 'case', 'catch', 'class', 'const', 'continue', 'debugger',
+  'default', 'delete', 'do', 'else', 'export', 'extends', 'false', 'finally',
+  'for', 'function', 'if', 'import', 'in', 'instanceof', 'new', 'null',
+  'return', 'super', 'switch', 'this', 'throw', 'true', 'try', 'typeof', 'var',
+  'void', 'while', 'with', 'yield'
+]);
+
 function leadingIdentifierChain(expr) {
   const m = (expr || '').trim().match(/^[A-Za-z_$][\w$]*(?:\s*\.\s*[A-Za-z_$][\w$]*)*/);
-  return m ? m[0].replace(/\s+/g, '') : null;
+  if (!m) return null;
+  const chain = m[0].replace(/\s+/g, '');
+  if (JS_RESERVED.has(chain.split('.')[0])) return null;
+  return chain;
 }
 
 // A DYNAMIC finding's name is read as a package name: never raw source text.
@@ -447,6 +462,7 @@ function sanitizeDynamicName(candidate) {
     s = m[0];
   }
   if (!s || s === '.' || s === '..') return null;
+  if (JS_RESERVED.has(s.split('.')[0])) return null;
   return s;
 }
 
@@ -536,6 +552,11 @@ function dynamicNameFromMasked(maskedExpr, strings) {
         if (sawLiteral) return null;
       }
     }
+    // A member access on the call RESULT (`makeUrl(x).href`, `resolve(y)?.href`)
+    // means the specifier is a property of the returned object — a URL/file
+    // value, never the callee's name. Naming the callee as the package
+    // (`pathToFileURL` ×31 in one real repo) manufactures a fake finding.
+    if (/^\??\./.test(exprMasked.slice(closeIdx + 1).trim())) return null;
     return callee;
   }
 
@@ -750,7 +771,14 @@ export function extractJsImports(sourceCode, filePath = '') {
     regex.lastIndex = 0;
     let match;
     while ((match = regex.exec(masked)) !== null) {
-      allMatches.push({ index: match.index, spec: match[1], isStatic, isConcat });
+      // Whole-statement type imports (`import type ... from`, `export type`)
+      // resolve through `@types/<name>`, not the runtime registry — flag them
+      // so verification can probe the declarations package. A default binding
+      // literally named `type` (`import type from 'pkg'`) is NOT type-only.
+      const typeOnly = pIdx === 0
+        && /(?:^|[^\w$])(?:import|export)\s+type(?=[\s*{])/.test(match[0])
+        && !/(?:import|export)\s+type\s+from\b/.test(match[0]);
+      allMatches.push({ index: match.index, spec: match[1], isStatic, isConcat, typeOnly });
     }
   }
 
@@ -766,6 +794,7 @@ export function extractJsImports(sourceCode, filePath = '') {
       spec,
       isStatic: false,
       isConcat: false,
+      typeOnly: true,
       lineOverride: sourceCode.slice(0, idx).split('\n').length
     });
   }
@@ -825,7 +854,8 @@ export function extractJsImports(sourceCode, filePath = '') {
         // +1: separator-consuming patterns (leading \n, ;, etc.) start the match
         // one char before the keyword, so include it when counting newlines
         line: m.lineOverride || getLineNumber(newlineOffsets, m.index + 1),
-        raw: rawSpec
+        raw: rawSpec,
+        ...(m.typeOnly ? { typeOnly: true } : {})
       });
     }
   }

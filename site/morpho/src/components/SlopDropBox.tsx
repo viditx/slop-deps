@@ -669,16 +669,95 @@ export function SlopDropBox() {
           className="sr-only"
         />
 
-        {/* Single Clean 16-Bit Stepped Pixel Drop Box */}
+        {/* Wrapper keeps pixel snowdrifts glued to the DropBox bezel during drag scale */}
         <div
-          className={`relative p-[2px] transition-all duration-200 pixel-card-clip shadow-[0_24px_64px_rgba(0,0,0,0.88)] ${
-            isDragging
-              ? 'bg-[#F5F5F0] scale-[1.015]'
-              : isHovered
-                ? 'bg-[#F5F5F0]/90'
-                : 'bg-[#F5F5F0]/70'
+          className={`relative transition-transform duration-200 ease-[cubic-bezier(0.23,1,0.32,1)] ${
+            isDragging ? 'scale-[1.015]' : ''
           }`}
         >
+          {/* Left Pixel Snowdrift & Icicles perched on top-left corner */}
+          <svg
+            aria-hidden="true"
+            viewBox="0 0 56 11"
+            shapeRendering="crispEdges"
+            className="pointer-events-none absolute -top-[5px] sm:-top-[7px] left-[3px] sm:left-[4px] z-20 w-[112px] h-[22px] sm:w-[168px] sm:h-[33px]"
+          >
+            {/* Dark separator outline below snow overhang */}
+            <rect x="0" y="3" width="48" height="3" fill="#040507" />
+            <rect x="4" y="6" width="4" height="4" fill="#040507" />
+            <rect x="15" y="6" width="3" height="2" fill="#040507" />
+            <rect x="26" y="6" width="4" height="4" fill="#040507" />
+
+            {/* Fluffy snow mound body (piled across corner + tapering inward) */}
+            <rect x="0" y="2" width="3" height="3" fill="#F5F5F0" />
+            <rect x="2" y="1" width="16" height="4" fill="#F5F5F0" />
+            <rect x="5" y="0" width="9" height="1" fill="#F5F5F0" />
+            <rect x="18" y="2" width="16" height="3" fill="#F5F5F0" />
+            <rect x="21" y="1" width="9" height="1" fill="#F5F5F0" />
+            <rect x="34" y="2" width="13" height="2" fill="#F5F5F0" />
+            <rect x="47" y="3" width="6" height="1" fill="#F5F5F0" />
+            <rect x="54" y="3" width="2" height="1" fill="#CBD5E1" />
+
+            {/* Crisp winter under-shadow & soft drift contour */}
+            <rect x="2" y="4" width="30" height="1" fill="#D6D6CE" />
+            <rect x="6" y="5" width="3" height="1" fill="#CBD5E1" />
+            <rect x="20" y="4" width="4" height="1" fill="#CBD5E1" />
+            <rect x="34" y="4" width="10" height="1" fill="#D6D6CE" />
+
+            {/* Hanging pixel icicles */}
+            <rect x="5" y="5" width="2" height="3" fill="#F5F5F0" />
+            <rect x="5" y="8" width="1" height="1" fill="#94A3B8" />
+            <rect x="16" y="5" width="1" height="2" fill="#CBD5E1" />
+            <rect x="27" y="5" width="2" height="2" fill="#F5F5F0" />
+            <rect x="27" y="7" width="1" height="2" fill="#94A3B8" />
+          </svg>
+
+          {/* Right Pixel Snowdrift & Icicles perched on top-right corner */}
+          <svg
+            aria-hidden="true"
+            viewBox="0 0 56 11"
+            shapeRendering="crispEdges"
+            className="pointer-events-none absolute -top-[5px] sm:-top-[7px] right-[3px] sm:right-[4px] z-20 w-[112px] h-[22px] sm:w-[168px] sm:h-[33px]"
+          >
+            {/* Dark separator outline below snow overhang */}
+            <rect x="8" y="3" width="48" height="3" fill="#040507" />
+            <rect x="47" y="6" width="4" height="4" fill="#040507" />
+            <rect x="35" y="6" width="3" height="3" fill="#040507" />
+            <rect x="22" y="6" width="3" height="2" fill="#040507" />
+
+            {/* Asymmetric fluffy snow mound body */}
+            <rect x="53" y="2" width="3" height="3" fill="#F5F5F0" />
+            <rect x="38" y="1" width="16" height="4" fill="#F5F5F0" />
+            <rect x="42" y="0" width="9" height="1" fill="#F5F5F0" />
+            <rect x="21" y="2" width="17" height="3" fill="#F5F5F0" />
+            <rect x="25" y="1" width="10" height="1" fill="#F5F5F0" />
+            <rect x="9" y="2" width="12" height="2" fill="#F5F5F0" />
+            <rect x="3" y="3" width="6" height="1" fill="#F5F5F0" />
+            <rect x="0" y="3" width="2" height="1" fill="#CBD5E1" />
+
+            {/* Crisp winter under-shadow */}
+            <rect x="24" y="4" width="30" height="1" fill="#D6D6CE" />
+            <rect x="46" y="5" width="4" height="1" fill="#CBD5E1" />
+            <rect x="30" y="4" width="5" height="1" fill="#CBD5E1" />
+            <rect x="12" y="4" width="9" height="1" fill="#D6D6CE" />
+
+            {/* Hanging pixel icicles */}
+            <rect x="48" y="5" width="2" height="3" fill="#F5F5F0" />
+            <rect x="49" y="8" width="1" height="1" fill="#94A3B8" />
+            <rect x="36" y="5" width="1" height="3" fill="#CBD5E1" />
+            <rect x="23" y="5" width="1" height="2" fill="#F5F5F0" />
+          </svg>
+
+          {/* Single Clean 16-Bit Stepped Pixel Drop Box */}
+          <div
+            className={`relative p-[2px] transition-colors duration-200 pixel-card-clip shadow-[0_24px_64px_rgba(0,0,0,0.88)] ${
+              isDragging
+                ? 'bg-[#F5F5F0]'
+                : isHovered
+                  ? 'bg-[#F5F5F0]/90'
+                  : 'bg-[#F5F5F0]/70'
+            }`}
+          >
           <div className="relative bg-[#080A0F]/95 border border-[#F5F5F0]/30 pixel-card-clip overflow-hidden">
             {/* Interactive Drop Area */}
             <div
@@ -1239,6 +1318,7 @@ export function SlopDropBox() {
               )}
             </div>
           </div>
+        </div>
         </div>
 
         {/* After the FIRST clean result is shown, the cat sits below the drop box and purrs (persisted in sessionStorage, with skip/reset control) */}

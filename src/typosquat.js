@@ -270,22 +270,54 @@ export function findTyposquatCandidate(name, ecosystem, ageDays = null, external
     if (CORPUS_CANON[ecosystem].has(canon)) return null;
   }
 
-  // Compare the package part after any scope; a scoped name cannot typosquat an
-  // unscoped popular package and vice versa.
-  const bare = ecosystem === 'npm' && name.startsWith('@') ? name.slice(name.indexOf('/') + 1) : name;
-  if (!name.startsWith('@') && isPopularPackage(bare, ecosystem, externalCorpus)) return null;
-  const normalized = normalizeName(bare);
+  // A scoped name is only ever compared to scoped corpus entries, and an unscoped
+  // name only to unscoped ones. Comparing the bare package part across that boundary
+  // flagged `@vueuse/core` as a lookalike of `cors`: the scope is part of the
+  // identity, so stripping it manufactures squats that do not exist.
+  const isScoped = ecosystem === 'npm' && name.startsWith('@') && name.includes('/');
+  const scopePart = isScoped ? name.slice(0, name.indexOf('/')) : '';
+  const pkgPart = isScoped ? name.slice(name.indexOf('/') + 1) : name;
+  const normalizedPkg = normalizeName(pkgPart);
+  const normalizedScope = isScoped ? normalizeName(scopePart) : '';
 
   let best = null;
   for (const entry of corpus) {
-    // Only the popular package itself is exempt; a different raw name that
-    // normalizes identically ('m0rgan' vs 'morgan') is a lookalike squat.
-    if (bare === entry.canonical) continue;
-    const distance = editDistance(normalized, entry.normalized);
-    const variant = distance === 0 || isCloseVariant(distance, entry.normalized.length);
-    if (!variant) continue;
-    if (!best || distance < best.distance) {
-      best = { canonical: entry.canonical, distance };
+    // Never compare across the scope boundary.
+    const entryScoped = entry.canonical.startsWith('@');
+    if (isScoped !== entryScoped) continue;
+
+    let entryPkgRaw = entry.canonical;
+    let entryScope = '';
+    if (entryScoped) {
+      const slash = entry.canonical.indexOf('/');
+      entryScope = entry.canonical.slice(0, slash);
+      entryPkgRaw = entry.canonical.slice(slash + 1);
+    }
+    if (!entryPkgRaw) continue;
+    // Corpus `normalized` is built inconsistently (curated/generated keep the scope,
+    // external corpora strip it), so derive the package-part form from `canonical`.
+    if (entry._pkgNorm === undefined) entry._pkgNorm = normalizeName(entryPkgRaw);
+    const pkgDist = editDistance(normalizedPkg, entry._pkgNorm);
+
+    if (!isScoped) {
+      if (pkgPart === entryPkgRaw) continue;
+      const variant = pkgDist === 0 || isCloseVariant(pkgDist, entry._pkgNorm.length);
+      if (!variant) continue;
+      if (!best || pkgDist < best.distance) best = { canonical: entry.canonical, distance: pkgDist };
+      continue;
+    }
+
+    // Scoped: same scope -> package-part similarity decides. Different scope ->
+    // only a lookalike scope carrying the identical package part is impersonation;
+    // a shared generic package part under an unrelated scope is not a squat.
+    const scopeDist = editDistance(normalizedScope, normalizeName(entryScope));
+    if (scopeDist === 0) {
+      if (pkgPart === entryPkgRaw) continue;
+      const variant = pkgDist === 0 || isCloseVariant(pkgDist, entry._pkgNorm.length);
+      if (!variant) continue;
+      if (!best || pkgDist < best.distance) best = { canonical: entry.canonical, distance: pkgDist };
+    } else if (pkgDist === 0 && (scopeDist === 1 || (scopeDist === 2 && normalizedScope.length >= 8))) {
+      if (!best || scopeDist < best.distance) best = { canonical: entry.canonical, distance: scopeDist };
     }
   }
   if (!best) return null;
