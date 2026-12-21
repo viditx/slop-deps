@@ -280,7 +280,7 @@ export function TopPixelBar({ visible, docked, customImageSrc }: TopPixelBarProp
               docked ? 'opacity-100' : 'opacity-0 pointer-events-none'
             }`}
           >
-            v0.0.8.1
+            v0.0.9
           </span>
         </div>
 

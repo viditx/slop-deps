@@ -1273,7 +1273,7 @@ export function SlopDepsCanvas() {
             data-testid="roadmap-strip"
             className="mt-3.5 sm:mt-4 flex flex-wrap items-center justify-center gap-x-2.5 sm:gap-x-3 gap-y-1 font-terminal text-[11px] sm:text-xs text-[#F5F5F0]/60"
           >
-            <span className="text-[#F5F5F0]/90 font-bold">v0.0.8.1</span>
+            <span className="text-[#F5F5F0]/90 font-bold">v0.0.9</span>
             <span className="text-[#F5F5F0]/35" aria-hidden="true">
               ·
             </span>

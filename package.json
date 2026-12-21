@@ -1,6 +1,6 @@
 {
   "name": "slop-deps",
-  "version": "0.0.8.1",
+  "version": "0.0.9",
   "description": "Fast, zero-dependency scanner for unverified package imports, AI-generated hallucinations, code slop, and leaked API keys across npm, PyPI, Crates.io, and Maven/Gradle.",
   "main": "src/index.js",
   "type": "module",

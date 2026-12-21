@@ -1,6 +1,11 @@
 # Changelog
 
-Changes to `slop-deps` follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and SemVer (with `0.0.8.1` kept as a local/GitHub patch tag).
+Changes to `slop-deps` follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.0.9] - 2026-12-21
+
+### Changed
+- Bumped package version from `0.0.8.1` to SemVer-valid `0.0.9` so npm registry publishing catches up with the `v0.0.8.1` fixes below (`v0.0.8.1` remains tagged on GitHub).
 
 ## [0.0.8.1] - 2026-12-21
 
